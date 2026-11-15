@@ -60,6 +60,22 @@ document.querySelectorAll('[role="tablist"]').forEach((tabList) => {
   });
 });
 
+document.getElementById('copy-citation').addEventListener('click', async () => {
+  const citation = document.getElementById('citation-code');
+  const status = document.getElementById('copy-status');
+  try {
+    await navigator.clipboard.writeText(citation.textContent);
+    status.textContent = 'BibTeX copied.';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(citation);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    status.textContent = 'Citation selected. Press Ctrl+C or ⌘C to copy.';
+  }
+});
+
 // Load the page counter only on the public site, keeping local previews out.
 if (window.location.origin === "https://madrid1011.github.io"
     && window.location.pathname === "/SCARF/") {

@@ -4,6 +4,12 @@ The static project page is `docs/index.html`. It uses `site.css`, `site.js`, and
 the self-contained assets in `docs/media/`. The page can be previewed locally
 with `python3 -m http.server 8765 --directory docs`.
 
+Use the same visual language as the GSPIM project page: warm white background,
+purple and gold accents, a compact navigation bar, rounded figure panels,
+and a dark artifact section. Keep the existing academic section names, paper
+content, figures, and awarded AE badges. Do not add promotional headings,
+oversized metric cards, or small-print clarification blocks.
+
 The published URL is `https://madrid1011.github.io/SCARF/`. GitHub Pages uses
 **GitHub Actions** as its source. `.github/workflows/pages.yml` validates page
 changes in pull requests and deploys changes merged into `main`. It can also

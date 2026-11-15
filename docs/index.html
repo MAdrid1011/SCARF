@@ -27,10 +27,16 @@
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-topbar"><nav class="wrap site-nav" aria-label="Main navigation">
+      <a class="site-brand" href="#top"><img src="media/favicon.svg" alt="" width="28" height="28">SCARF</a>
+      <div class="site-nav-links"><a href="#method">Dataflow</a><a href="#qualitative">Visualization</a><a href="#results">Results</a><a href="#artifact">Artifact</a></div>
+      <a class="site-nav-paper" href="media/scarf-paper.pdf">Paper ↗</a>
+    </nav></header>
     <main id="main">
       <section class="hero" id="top" aria-labelledby="hero-title">
         <div class="wrap hero-inner">
-          <h1 id="hero-title">SCARF: A Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator with Semantic Reuse and Fused Dataflow</h1>
+          <div class="project-wordmark" aria-hidden="true">SC<span>ARF</span><i></i></div>
+          <h1 id="hero-title"><span class="visually-hidden">SCARF: </span>A Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator with Semantic Reuse and Fused Dataflow</h1>
           <p class="authors">Zirui Ma · Zhihua Fan · Haibin Wu · Wenxing Li · Fulin Zhang · Dongrui Fan · Xiaochun Ye · Wenming Li</p>
           <p class="affiliations">Institute of Computing Technology, Chinese Academy of Sciences · University of Chinese Academy of Sciences</p>
           <p class="venue-line">MICRO 2026</p>
@@ -157,11 +163,11 @@
             <button class="result-tab" type="button" role="tab" id="tab-ablation" aria-controls="panel-ablation" aria-selected="false" tabindex="-1">Ablation</button>
           </div>
           <div class="result-panel" id="panel-performance" role="tabpanel" aria-labelledby="tab-performance">
-            <h3>Faster end to end.</h3>
+            <h3>End-to-End Performance</h3>
             <a class="result-image" href="media/performance.webp" target="_blank" rel="noopener"><img src="media/performance.webp" alt="End-to-end speedup over Orin NX for nine model-dataset pairs and normalized stage latency breakdown." width="2600" height="1961" loading="lazy"></a>
           </div>
           <div class="result-panel" id="panel-ablation" role="tabpanel" aria-labelledby="tab-ablation" hidden>
-            <h3>Both ideas contribute.</h3>
+            <h3>Ablation Study</h3>
             <a class="result-image" href="media/ablation.webp" target="_blank" rel="noopener"><img src="media/ablation.webp" alt="Speedup of FSDR only, SAES only, and their combination across nine model-dataset pairs." width="2600" height="890" loading="lazy"></a>
           </div>
         </div>
@@ -185,8 +191,8 @@
 
       <section class="section citation-section" id="bibtex" aria-labelledby="bibtex-title">
         <div class="wrap citation">
-          <h2 id="bibtex-title">BibTeX</h2>
-          <pre><code>@inproceedings{ma2026scarf,
+          <div class="citation-heading"><h2 id="bibtex-title">BibTeX</h2><button id="copy-citation" class="copy-button" type="button">Copy BibTeX</button></div>
+          <pre><code id="citation-code">@inproceedings{ma2026scarf,
   author    = {Zirui Ma and Zhihua Fan and Haibin Wu and Wenxing Li and
                Fulin Zhang and Dongrui Fan and Xiaochun Ye and Wenming Li},
   title     = {{SCARF}: A Scene-Adaptive Depth-Guided {G-3DGS}
@@ -199,6 +205,7 @@
   doi       = {10.1109/MICRO67795.2026.00172},
   url       = {https://doi.org/10.1109/MICRO67795.2026.00172}
 }</code></pre>
+          <span id="copy-status" role="status"></span>
         </div>
       </section>
     </main>
