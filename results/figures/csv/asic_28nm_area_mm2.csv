@@ -1,0 +1,7 @@
+group,label,Area (mm^2)
+__caption__,,(a) Subsystem Area (mm^2)
+MMCU,Area (mm^2),2.246
+SRAM SPM,Area (mm^2),0.895
+GGU,Area (mm^2),5.553
+Tile FSDR,Area (mm^2),0.32
+MVU Ctrl,Area (mm^2),0.161

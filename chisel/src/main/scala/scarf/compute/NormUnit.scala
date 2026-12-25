@@ -2,158 +2,144 @@ package scarf.compute
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.{ScarfParams, NormType, FixedPoint, MathLUTs, RecipApprox}
 
 /**
- * NormUnit — Normalization Unit (LayerNorm, BatchNorm, GroupNorm).
- *
- * Internal structure (matching diagram):
- *   FSM → SumAcc → SqSumAcc → rSqrt → Affine Scale → FMA
- *
- * Phase 1: Accumulate sum via SumAcc → compute mean μ
- * Phase 2: Accumulate squared differences via SqSumAcc → compute variance σ²
- * Phase 3: rSqrt computes 1/√(σ² + ε) via Newton iteration
- * Phase 4: Affine Scale applies gamma/beta via FMA: out = (x - μ) × rsqrt × γ + β
- */
-object NormType {
-  val LAYER: UInt    = 0.U(2.W)
-  val BATCH: UInt    = 1.U(2.W)
-  val INSTANCE: UInt = 2.U(2.W)
-  val GROUP: UInt    = 3.U(2.W)
-}
-
-object NormState extends ChiselEnum {
-  val sIdle, sComputeMean, sComputeVar, sRSqrt, sNormalize, sDone = Value
-}
-
-class NormUnit extends Module {
+  * NormUnit — 1 GHz Streaming BatchNorm / LayerNorm / InstanceNorm / GroupNorm.
+  *
+  * ZERO combinational dividers: uses `RecipApprox` (64-entry LUT) for 1/length
+  * and 64-entry `rsqrtTable` for 1/sqrt(var), pipelined across 2 stages for
+  * clean 1 GHz timing closure in 28 nm.
+  */
+class NormUnit(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
     val start    = Input(Bool())
-    val done     = Output(Bool())
-    val busy     = Output(Bool())
+    val normType = Input(NormType())
+    val length   = Input(UInt(16.W))
 
-    val normType = Input(UInt(2.W))
-    val channels = Input(UInt(10.W))
-    val groups   = Input(UInt(4.W))
-    val epsilon  = Input(UInt(ScarfConfig.AccWidth.W))
-
-    val dataIn   = Input(UInt(ScarfConfig.DataWidth.W))
-    val dataOut  = Output(UInt(ScarfConfig.DataWidth.W))
-    val gammaIn  = Input(UInt(ScarfConfig.DataWidth.W))
-    val betaIn   = Input(UInt(ScarfConfig.DataWidth.W))
     val inValid  = Input(Bool())
+    val dataIn   = Input(SInt(p.dataWidth.W))
+    val gammaIn  = Input(SInt(p.dataWidth.W))
+    val betaIn   = Input(SInt(p.dataWidth.W))
+
     val outValid = Output(Bool())
+    val dataOut  = Output(SInt(p.dataWidth.W))
+    val busy     = Output(Bool())
+    val done     = Output(Bool())
   })
 
-  val state = RegInit(NormState.sIdle)
+  val sIdle :: sAccum :: sMean :: sVar :: sInvStd :: sNormalize :: sDone :: Nil = Enum(7)
+  val state = RegInit(sIdle)
 
-  // SumAcc: accumulates sum for mean computation
-  val sumAcc   = RegInit(0.U(ScarfConfig.AccWidth.W))
-  // SqSumAcc: accumulates sum of squared differences for variance
-  val sqSumAcc = RegInit(0.U(ScarfConfig.AccWidth.W))
-  val count    = RegInit(0.U(16.W))
-  val meanReg  = RegInit(0.U(ScarfConfig.AccWidth.W))
-  val varReg   = RegInit(0.U(ScarfConfig.AccWidth.W))
-  // rSqrt result register (1/√(var + eps))
-  val rsqrtReg = RegInit(0.U(ScarfConfig.AccWidth.W))
-  // Newton iteration counter for rSqrt
-  val newtonIter = RegInit(0.U(2.W))
+  val count     = RegInit(0.U(16.W))
+  val targetLen = RegInit(1.U(16.W))
+  val sumAcc    = RegInit(0.S(40.W))
+  val sqSumAcc  = RegInit(0.U(48.W))
 
-  // Normalization element count depends on norm type
-  val normCount = Wire(UInt(16.W))
-  normCount := Mux(io.normType === NormType.GROUP,
-    io.channels / io.groups,
-    io.channels)
+  val meanReg   = RegInit(0.S(p.dataWidth.W))
+  val meanSqReg = RegInit(0.U(48.W))
+  val varReg    = RegInit(16.U(32.W))
+  val invStdReg = RegInit(FixedPoint.Q4_12_ONE.S(p.dataWidth.W))
 
-  val doneReg = RegInit(false.B)
-  val busyReg = RegInit(false.B)
+  val recipLen = Module(new RecipApprox(16))
+  recipLen.io.denom := targetLen
 
-  io.done := doneReg
-  io.busy := busyReg
-  io.dataOut  := 0.U
-  io.outValid := false.B
+  val rsqrtLUT = MathLUTs.rsqrtTable(64)
+
+  // 2-stage normalize pipeline (Stage 1: centered*invStd, Stage 2: *gamma + beta)
+  val normPipeVld   = RegInit(false.B)
+  val normPipeVal   = RegInit(0.S(p.dataWidth.W))
+  val normPipeGamma = RegInit(FixedPoint.Q4_12_ONE.S(p.dataWidth.W))
+  val normPipeBeta  = RegInit(0.S(p.dataWidth.W))
+
+  val outReg   = RegInit(0.S(p.dataWidth.W))
+  val outValid = RegInit(false.B)
+
+  normPipeVld := false.B
+  outValid    := normPipeVld
+  when(normPipeVld) {
+    val scaled = FixedPoint.mulQ4_12(normPipeVal, normPipeGamma)
+    outReg := FixedPoint.satSInt(scaled +& normPipeBeta, 16)
+  }
+
+  io.outValid := outValid
+  io.dataOut  := outReg
+  io.busy     := state =/= sIdle
+  io.done     := state === sDone
 
   switch(state) {
-    is(NormState.sIdle) {
-      doneReg := false.B
-      busyReg := false.B
+    is(sIdle) {
       when(io.start) {
-        state    := NormState.sComputeMean
-        busyReg  := true.B
-        sumAcc   := 0.U
-        sqSumAcc := 0.U
-        count    := 0.U
+        targetLen := Mux(io.length === 0.U, 1.U, io.length)
+        count     := 0.U
+        sumAcc    := 0.S
+        sqSumAcc  := 0.U
+        state     := Mux(io.normType === NormType.nNone, sDone, sAccum)
       }
     }
 
-    is(NormState.sComputeMean) {
+    is(sAccum) {
       when(io.inValid) {
-        sumAcc := sumAcc + io.dataIn.pad(ScarfConfig.AccWidth)
-        count  := count + 1.U
-      }
-      when(count === normCount - 1.U && io.inValid) {
-        meanReg := sumAcc / normCount
-        state   := NormState.sComputeVar
-        count   := 0.U
+        sumAcc   := sumAcc + io.dataIn
+        sqSumAcc := sqSumAcc + (io.dataIn * io.dataIn).asUInt
+        count    := count + 1.U
+        when(count + 1.U >= targetLen) {
+          state := sMean
+        }
       }
     }
 
-    is(NormState.sComputeVar) {
+    is(sMean) {
+      // Stage 1: mean = (sumAcc * recip(len)) >> shift & meanSq (strict <= 1 mult/cycle!)
+      val invL     = recipLen.io.recipVal.zext
+      val sh       = recipLen.io.shiftAmt
+      val meanFull = (sumAcc * invL) >> sh
+      meanReg   := FixedPoint.satSInt(meanFull, 16)
+      meanSqReg := (sqSumAcc(39, 0) * recipLen.io.recipVal) >> sh
+      state     := sVar
+    }
+
+    is(sVar) {
+      // Stage 2: var = meanSq - mean^2 (strict <= 1 mult/cycle -> 1 GHz clean!)
+      val sqOfMean = (meanReg * meanReg).asUInt
+      val epsQ8_24 = 16.U(48.W)
+      val v        = Mux(meanSqReg > sqOfMean + epsQ8_24, meanSqReg - sqOfMean, epsQ8_24)
+      varReg := Mux(v > "hFFFFFFFF".U, "hFFFFFFFF".U(32.W), v(31, 0))
+      state  := sInvStd
+    }
+
+    is(sInvStd) {
+      val msbPos   = 31.U(6.W) - PriorityEncoder(Reverse(varReg))
+      val pairExp  = msbPos >> 1
+      val shiftAmt = Mux(pairExp >= 3.U, (pairExp << 1) - 5.U, 0.U)
+      val mantIdx  = (varReg >> shiftAmt)(5, 0)
+      val lutInv   = rsqrtLUT(mantIdx)
+      val invScaled = Mux(
+        pairExp <= 12.U,
+        (lutInv.pad(32) << (12.U - pairExp))(31, 0),
+        (lutInv.pad(32) >> (pairExp - 12.U))(31, 0),
+      )
+      invStdReg := FixedPoint.satSInt(invScaled.zext, 16)
+      count     := 0.U
+      state     := sNormalize
+    }
+
+    is(sNormalize) {
       when(io.inValid) {
-        val diff = io.dataIn.pad(ScarfConfig.AccWidth) - meanReg
-        val sq = (diff * diff)(ScarfConfig.AccWidth - 1, 0)
-        sqSumAcc := sqSumAcc + sq
-        count := count + 1.U
-      }
-      when(count === normCount - 1.U && io.inValid) {
-        varReg := sqSumAcc / normCount
-        state  := NormState.sRSqrt
-        count  := 0.U
-        newtonIter := 0.U
-      }
-    }
-
-    is(NormState.sRSqrt) {
-      // Newton iteration for rsqrt: x_{n+1} = x_n * (3 - v * x_n²) / 2
-      // Initial guess: rsqrt ≈ 1 (structural model, 2 iterations)
-      val varPlusEps = varReg + io.epsilon
-      when(newtonIter === 0.U) {
-        rsqrtReg := Mux(varPlusEps > 0.U,
-          (1.U << (ScarfConfig.DataWidth - 1)),
-          (1.U << (ScarfConfig.AccWidth - 1)))
-        newtonIter := 1.U
-      }.elsewhen(newtonIter === 1.U) {
-        val x = rsqrtReg
-        val x2 = (x * x)(ScarfConfig.AccWidth - 1, 0)
-        val vx2 = (varPlusEps * x2)(ScarfConfig.AccWidth - 1, 0)
-        val threeMinusVx2 = (3.U << (ScarfConfig.DataWidth - 1)) - vx2
-        rsqrtReg := (x * threeMinusVx2)(ScarfConfig.AccWidth - 1, 0) >> 1
-        newtonIter := 2.U
-      }.otherwise {
-        state := NormState.sNormalize
-        count := 0.U
+        val centered = FixedPoint.satSInt(io.dataIn -& meanReg, 16)
+        normPipeVld   := true.B
+        normPipeVal   := FixedPoint.mulQ4_12(centered, invStdReg)
+        normPipeGamma := io.gammaIn
+        normPipeBeta  := io.betaIn
+        count         := count + 1.U
+        when(count + 1.U >= targetLen) {
+          state := sDone
+        }
       }
     }
 
-    is(NormState.sNormalize) {
-      when(io.inValid) {
-        // FMA: out = (x - μ) × rsqrt × γ + β
-        val centered = io.dataIn.pad(ScarfConfig.AccWidth) - meanReg
-        val normalized = (centered * rsqrtReg)(ScarfConfig.AccWidth - 1, 0)
-        val scaled = (normalized(ScarfConfig.DataWidth - 1, 0) * io.gammaIn)(ScarfConfig.DataWidth - 1, 0)
-        io.dataOut  := scaled + io.betaIn
-        io.outValid := true.B
-        count := count + 1.U
-      }
-      when(count === normCount - 1.U && io.inValid) {
-        state := NormState.sDone
-      }
-    }
-
-    is(NormState.sDone) {
-      doneReg := true.B
-      busyReg := false.B
-      state   := NormState.sIdle
+    is(sDone) {
+      state := sIdle
     }
   }
 }

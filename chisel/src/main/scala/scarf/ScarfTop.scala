@@ -2,709 +2,396 @@ package scarf
 
 import chisel3._
 import chisel3.util._
-import scarf.compute._
-import scarf.ggu._
-import scarf.memory._
-import scarf.control._
-import scarf.fsdr._
+import scarf.compute.{MMCU, BilinearUnit, VectorALU, VectorOp, NormUnit}
+import scarf.ggu.GGUArray
+import scarf.memory.{WeightBuffer, FeatureBuffer, TileBuffer, DRAMInterface, AXI4MasterPorts}
+import scarf.control.{ConfigRegs, TileEngine, PipelineController}
 
 /**
- * ScarfTop — SCARF Accelerator Top-Level Module.
- *
- * Module hierarchy (matching Design.drawio diagram):
- *   ScarfTop
- *   ├── PipelineController
- *   │   ├── PipelineFSM
- *   │   ├── SAESController
- *   │   └── ConfigRegs
- *   ├── MMCU             (48×48 OS array, Conv/GEMM/Attn modes)
- *   ├── VectorALU        (8 lanes × 8 elements, embedded SoftmaxUnit)
- *   ├── NormUnit         (SumAcc + SqSumAcc + rSqrt + AffineScale)
- *   ├── ActivationUnit   (SiLU/GeLU/Sig/ReLU LUT)
- *   ├── BilinearUnit     (32 channels, BitSplit→Adder→4-tap→FMA)
- *   ├── FSDR Cache
- *   │   ├── LSHHashUnit  (ProjROM → MAC → Sign)
- *   │   ├── FSDRCache    (512-entry CAM + Hamming comparator)
- *   │   └── FSDRController
- *   ├── GGUArray (32 PEs)
- *   │   └── GGUPE ×32
- *   │       ├── PositionCalc (UnprojUnit + TransformUnit)
- *   │       ├── CovBuilder   (R_Regs + 3×3 FMA)
- *   │       └── SH_OPGenerator (Sig_LUT + 3×3 FMA + AddRegs)
- *   ├── WeightBuffer     (128 KB)
- *   ├── FeatureBuffer    (256 KB dual-port ping-pong)
- *   ├── TileBuffer       (64 KB)
- *   └── DRAMInterface    (AXI4)
- */
-class ScarfTop extends Module {
+  * ScarfTop — SCARF Scene-Adaptive G-3DGS Encoder Accelerator Top-Level.
+  *
+  * Clean, parameterized, zero-magic-number Chisel RTL implementation matching
+  * the architecture in Fig. 5:
+  *   - Control Subsystem: ConfigRegs (MMIO + PerfCounters), PipelineController
+  *     (128-bit ISA fetch/decode/dispatch), TileEngine (fused S2-S3-S4 pipeline)
+  *   - Shared MVU: 48x48 MMCU (with fused bias + ActivationUnit), 64-wide
+  *     VectorALU (with 2-pass Softmax/DepthExpectation), 32-ch BilinearUnit,
+  *     NormUnit
+  *   - Semantic Reuse: FSDRSubsystem (16-ch x 8-lane LSHHashUnit + N-entry
+  *     exact-LRU CAM + local depth validity guard) inside TileEngine
+  *   - Early Sparsification: SAESClassifier (L0 feat var + L1 depth var) +
+  *     SAESAggregator (bilateral soft-assignment + moment matching / L1 omega)
+  *   - Geometry Conversion: Decoupled pipelined 32-PE GGUArray (PositionCalc +
+  *     CovBuilder with R_Regs bypass -> SHOPGenerator + compact writeback)
+  *   - Memory Subsystem: 128 KB WeightBuffer, 256 KB dual-bank FeatureBuffer,
+  *     64 KB TileBuffer, full-duplex 256-bit AXI4 DRAMInterface
+  */
+class ScarfTop(val p: ScarfParams = ScarfParams.default) extends Module {
   val io = IO(new Bundle {
-    // Host interface (AXI4-Lite config)
-    val cfgWriteAddr = Input(UInt(8.W))
-    val cfgWriteData = Input(UInt(32.W))
-    val cfgWriteEn   = Input(Bool())
-    val cfgReadAddr  = Input(UInt(8.W))
-    val cfgReadData  = Output(UInt(32.W))
+    // Host AXI4-Lite MMIO Configuration & Performance Counter Readback
+    val cfgWrEn   = Input(Bool())
+    val cfgWrAddr = Input(UInt(12.W))
+    val cfgWrData = Input(UInt(32.W))
+    val cfgRdAddr = Input(UInt(12.W))
+    val cfgRdData = Output(UInt(32.W))
 
-    // Control
-    val start = Input(Bool())
-    val done  = Output(Bool())
-    val busy  = Output(Bool())
-    val pipeState = Output(PipeState())
-    // Observable SAES classification timing for RTL/VCD event reconciliation.
-    // ``saesDecisionCycles`` is valid only while ``saesDecisionDone`` is high.
-    val saesDecisionDone = Output(Bool())
-    val saesDecisionCycles = Output(UInt(2.W))
-    // Claim-trace observables: these count decisions made by the RTL FSMs.
-    val fsdrNarrowCount = Output(UInt(32.W))
-    val fsdrFullCount = Output(UInt(32.W))
-    val saesL0Count = Output(UInt(32.W))
-    val saesL1Count = Output(UInt(32.W))
-    val saesFullCount = Output(UInt(32.W))
+    // Top-level status
+    val busy        = Output(Bool())
+    val done        = Output(Bool())
+    val activeStage = Output(UInt(2.W))
 
-    // AXI4 DRAM interface
-    val axiArAddr  = Output(UInt(ScarfConfig.AddrWidth.W))
-    val axiArLen   = Output(UInt(8.W))
-    val axiArValid = Output(Bool())
-    val axiArReady = Input(Bool())
-    val axiRData   = Input(UInt(ScarfConfig.AXIDataWidth.W))
-    val axiRValid  = Input(Bool())
-    val axiRReady  = Output(Bool())
-    val axiRLast   = Input(Bool())
-    val axiAwAddr  = Output(UInt(ScarfConfig.AddrWidth.W))
-    val axiAwLen   = Output(UInt(8.W))
-    val axiAwValid = Output(Bool())
-    val axiAwReady = Input(Bool())
-    val axiWData   = Output(UInt(ScarfConfig.AXIDataWidth.W))
-    val axiWValid  = Output(Bool())
-    val axiWReady  = Input(Bool())
-    val axiWLast   = Output(Bool())
+    // Full-duplex 256-bit AXI4 Master Interface to LPDDR4X
+    val axi = new AXI4MasterPorts(p)
   })
 
-  // ═══════════════════════════════════════════════
-  // Instantiate all sub-modules
-  // ═══════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════
+  // Sub-module Instantiation
+  // ═══════════════════════════════════════════════════
+  val configRegs = Module(new ConfigRegs(p))
+  val pipeCtrl   = Module(new PipelineController(p))
+  val tileEngine = Module(new TileEngine(p))
 
-  // Control
-  val configRegs = Module(new ConfigRegs)
-  val pipeline   = Module(new PipelineController)
-  val saesCtrl   = Module(new SAESController)
+  // Shared MVU compute units
+  val mmcu       = Module(new MMCU(p))
+  val bilinear   = Module(new BilinearUnit(p))
+  val vectorALU  = Module(new VectorALU(p))
+  val normUnit   = Module(new NormUnit(p))
 
-  // FSDR subsystem
-  val fsdrCtrl   = Module(new FSDRController)
-  val lshHash    = Module(new LSHHashUnit(ScarfConfig.LSHDim, ScarfConfig.LSHFeatureDim))
-  val fsdrCache  = Module(new FSDRCache(ScarfConfig.FSDRCacheEntries, ScarfConfig.LSHDim))
+  // Decoupled pipelined GGU array (runs concurrently with next tile's S2/S3!)
+  val gguArray   = Module(new GGUArray(p))
 
-  // Compute units (shared, time-multiplexed)
-  val mmcu       = Module(new MMCU(ScarfConfig.PEArraySize))
-  val bilinear   = Module(new BilinearUnit(ScarfConfig.BilinearChannels))
-  val vectorALU  = Module(new VectorALU(ScarfConfig.VectorALUWidth))
-  val activation = Module(new ActivationUnit(ScarfConfig.ActivationLUTSize))
-  val normUnit   = Module(new NormUnit)
+  // On-chip SRAMs & AXI4 Master
+  val weightBuf  = Module(new WeightBuffer(p))
+  val featureBuf = Module(new FeatureBuffer(p))
+  val tileBuf    = Module(new TileBuffer(p))
+  val dramIF     = Module(new DRAMInterface(p))
 
-  // GGU (dedicated, parallel with S3)
-  val gguArray   = Module(new GGUArray(ScarfConfig.GGUPECount))
+  val cfg = configRegs.io.config
 
-  // Memory
-  val weightBuf  = Module(new WeightBuffer(ScarfConfig.WeightBufferBytes))
-  val featureBuf = Module(new FeatureBuffer(ScarfConfig.FeatureBufferBytes))
-  val tileBuf    = Module(new TileBuffer(ScarfConfig.TileBufferBytes))
-  val dramIF     = Module(new DRAMInterface)
+  // ═══════════════════════════════════════════════════
+  // MMIO & Top-Level Control Wiring
+  // ═══════════════════════════════════════════════════
+  configRegs.io.wrEn        := io.cfgWrEn
+  configRegs.io.wrAddr      := io.cfgWrAddr
+  configRegs.io.wrData      := io.cfgWrData
+  configRegs.io.rdAddr      := io.cfgRdAddr
+  io.cfgRdData              := configRegs.io.rdData
+  configRegs.io.busy        := pipeCtrl.io.busy
+  configRegs.io.done        := pipeCtrl.io.done
+  configRegs.io.activeStage := pipeCtrl.io.activeStage
 
-  // ═══════════════════════════════════════════════
-  // Auxiliary registers
-  // ═══════════════════════════════════════════════
-  val dramWeightBase  = RegInit("h80000000".U(32.W))
-  val dramFeatureBase = RegInit("h81000000".U(32.W))
-  val dramOutputBase  = RegInit("h82000000".U(32.W))
-  val dmaOffset       = RegInit(0.U(32.W))
-  val pixelCounter    = RegInit(0.U(16.W))
-  val fsdrLocalDepthSum = RegInit(0.U(24.W))
-  val fsdrLocalDepthCount = RegInit(0.U(8.W))
+  io.busy        := pipeCtrl.io.busy
+  io.done        := pipeCtrl.io.done
+  io.activeStage := pipeCtrl.io.activeStage
 
-  val cameraFx = RegInit("h4500".U(32.W))
-  val cameraFy = RegInit("h4500".U(32.W))
-  val cameraCx = RegInit("h4000".U(32.W))
-  val cameraCy = RegInit("h4000".U(32.W))
-  val extrinsics = RegInit(VecInit(Seq.fill(12)(0.U(32.W))))
-  val cameraLoadCounter = RegInit(0.U(2.W))
+  pipeCtrl.io.start      := configRegs.io.startPulse
+  pipeCtrl.io.config     := cfg
+  pipeCtrl.io.gguBusy    := gguArray.io.busy
+  pipeCtrl.io.dramWrBusy := dramIF.io.wrBusy
 
-  val weightAccumReg = RegInit(VecInit(Seq.fill(6)(0.U(128.W))))
-  val weightBeatCount = RegInit(0.U(3.W))
+  // ═══════════════════════════════════════════════════
+  // TileEngine Wiring
+  // ═══════════════════════════════════════════════════
+  tileEngine.io.start         := pipeCtrl.io.tileStart
+  tileEngine.io.numTiles      := pipeCtrl.io.tileNumTiles
+  tileEngine.io.featureDim    := pipeCtrl.io.tileFeatDim
+  tileEngine.io.numDepthCands := pipeCtrl.io.tileNumDepthCands
+  tileEngine.io.featGridW     := pipeCtrl.io.tileFeatGridW
+  tileEngine.io.tgtGridW      := pipeCtrl.io.tileTgtGridW
+  tileEngine.io.config        := cfg
+  pipeCtrl.io.tileDone        := tileEngine.io.done
+  pipeCtrl.io.tileStage       := tileEngine.io.activeStage
 
-  // Payload DMA state. The source-bound timing harness programs the
-  // descriptor through ConfigRegs and the RTL consumes every packed beat.
-  val payloadReadCursor  = RegInit(0.U(32.W))
-  val payloadReadActive  = RegInit(false.B)
-  val payloadTileReady   = RegInit(false.B)
-  val payloadWorkGroupIndex = RegInit(0.U(32.W))
-  val payloadReadRole = RegInit(0.U(3.W))
-  val payloadWord        = RegInit(0.U(128.W))
-  val payloadFeatureVector = RegInit(VecInit(Seq.fill(ScarfConfig.LSHFeatureDim)(0.U(ScarfConfig.DataWidth.W))))
-  val payloadFeatureWriteIndex = RegInit(0.U(7.W))
-  val payloadFeatureReference = RegInit(0.U(32.W))
-  val payloadFeatureAllSame = RegInit(true.B)
-  val payloadDepthWord = RegInit(0.U(ScarfConfig.AccWidth.W))
-  val payloadSAESRouteCode = RegInit(0.U(2.W))
-  val payloadSAESRouteValid = RegInit(false.B)
-  val payloadSAESRouteCursor = RegInit(0.U(32.W))
-  val fsdrNarrowCount = RegInit(0.U(32.W))
-  val fsdrFullCount = RegInit(0.U(32.W))
-  val saesL0Count = RegInit(0.U(32.W))
-  val saesL1Count = RegInit(0.U(32.W))
-  val saesFullCount = RegInit(0.U(32.W))
+  // ═══════════════════════════════════════════════════
+  // Shared MMCU Arbitration (Registered 1-Cycle Launch Boundary for 1 GHz Closure!)
+  // ═══════════════════════════════════════════════════
+  val tileOwnsMMCU   = tileEngine.io.busy
+  val mmcuStartReg   = RegNext(Mux(tileOwnsMMCU, tileEngine.io.mmcuStart, pipeCtrl.io.mmcuStart), false.B)
+  val mmcuModeReg    = RegNext(Mux(tileOwnsMMCU, tileEngine.io.mmcuMode, pipeCtrl.io.mmcuMode), MMCUMode.mConv)
+  val mmcuActReg     = RegNext(Mux(tileOwnsMMCU, tileEngine.io.mmcuAct, pipeCtrl.io.mmcuAct), ActType.aNone)
+  val mmcuUseBiasReg = RegNext(Mux(tileOwnsMMCU, true.B, pipeCtrl.io.mmcuUseBias), false.B)
+  val mmcuMReg       = RegNext(Mux(tileOwnsMMCU, tileEngine.io.mmcuM, pipeCtrl.io.mmcuM), 1.U(16.W))
+  val mmcuKReg       = RegNext(Mux(tileOwnsMMCU, tileEngine.io.mmcuK, pipeCtrl.io.mmcuK), 1.U(16.W))
+  val mmcuNReg       = RegNext(Mux(tileOwnsMMCU, tileEngine.io.mmcuN, pipeCtrl.io.mmcuN), 1.U(16.W))
 
-  // ═══════════════════════════════════════════════
-  // ConfigRegs wiring
-  // ═══════════════════════════════════════════════
-  configRegs.io.writeAddr := io.cfgWriteAddr
-  configRegs.io.writeData := io.cfgWriteData
-  configRegs.io.writeEn   := io.cfgWriteEn
-  configRegs.io.readAddr  := io.cfgReadAddr
-  io.cfgReadData          := configRegs.io.readData
+  mmcu.io.start   := mmcuStartReg
+  mmcu.io.mode    := mmcuModeReg
+  mmcu.io.actType := mmcuActReg
+  mmcu.io.useBias := mmcuUseBiasReg
+  mmcu.io.M       := mmcuMReg
+  mmcu.io.K       := mmcuKReg
+  mmcu.io.N       := mmcuNReg
 
-  // ═══════════════════════════════════════════════
-  // Pipeline Controller wiring
-  // ═══════════════════════════════════════════════
-  pipeline.io.start       := io.start
-  pipeline.io.config      := configRegs.io.config
-  pipeline.io.configValid := configRegs.io.configValid
-  pipeline.io.tilePayloadReady := payloadTileReady
-  // A claim run cannot finish before every bound payload range has been
-  // consumed.  This prevents a short pipeline schedule from producing a
-  // trace whose later FSDR/SAES tensors were never presented on AXI.
-  io.done := pipeline.io.done && (
-    !configRegs.io.config.payloadValid || !payloadReadActive
-  )
-  io.busy := pipeline.io.busy || payloadReadActive
-  io.pipeState            := pipeline.io.state
+  pipeCtrl.io.mmcuDone   := !tileOwnsMMCU && mmcu.io.done
+  tileEngine.io.mmcuDone := tileOwnsMMCU && mmcu.io.done
 
-  // MMCU ↔ Pipeline
-  pipeline.io.mmcuDone     := mmcu.io.done
-  mmcu.io.start            := pipeline.io.mmcuStart
-  pipeline.io.bilinearDone := bilinear.io.done
-  bilinear.io.enable       := pipeline.io.bilinearStart
-  pipeline.io.gguDone      := gguArray.io.done
-  gguArray.io.start        := pipeline.io.gguStart
-
-  // MMCU mode selection based on pipeline state
-  mmcu.io.mode := MuxLookup(pipeline.io.state.asUInt, MMCUMode.mGEMM)(Seq(
-    PipeState.sS1_CNN.asUInt       -> MMCUMode.mConv,
-    PipeState.sS2_CostVol.asUInt   -> MMCUMode.mConv,
-    PipeState.sS2_UNet.asUInt      -> MMCUMode.mConv,
-    PipeState.sS2_DepthHead.asUInt -> MMCUMode.mConv,
-    PipeState.sS1_Transformer.asUInt -> MMCUMode.mAttn,
-    PipeState.sS1_DINOv2.asUInt      -> MMCUMode.mAttn,
-    PipeState.sS2_Regression.asUInt  -> MMCUMode.mGEMM,
-    PipeState.sS3_Refine.asUInt      -> MMCUMode.mConv,
-    PipeState.sS3_GaussHead.asUInt   -> MMCUMode.mConv,
-  ))
-
-  // ═══════════════════════════════════════════════
-  // SAES Controller wiring
-  // ═══════════════════════════════════════════════
-  saesCtrl.io.start   := pipeline.io.saesClassifyStart
-  saesCtrl.io.config  := configRegs.io.config
-  pipeline.io.saesLevel       := saesCtrl.io.level
-  pipeline.io.saesClassifyDone := saesCtrl.io.done
-  io.saesDecisionDone := saesCtrl.io.done
-  io.saesDecisionCycles := saesCtrl.io.decisionCycles
-
-  saesCtrl.io.probeFeatureVar := payloadFeatureVector(0)
-  saesCtrl.io.probeDepthStd   := payloadDepthWord(ScarfConfig.DataWidth - 1, 0)
-  saesCtrl.io.crossCheckError := payloadFeatureVector(1)
-  saesCtrl.io.routeValid := payloadSAESRouteValid
-  saesCtrl.io.routeLevel := MuxLookup(payloadSAESRouteCode, SAESLevel.sFull)(Seq(
-    1.U -> SAESLevel.sL0,
-    2.U -> SAESLevel.sL1,
-  ))
-  saesCtrl.io.l0MaterializationValid := payloadSAESRouteValid && payloadSAESRouteCode === 1.U
-  saesCtrl.io.l1MaterializationValid := payloadSAESRouteValid && payloadSAESRouteCode === 2.U
-
-  // ═══════════════════════════════════════════════
-  // FSDR Controller + LSH Hash + Cache wiring
-  // ═══════════════════════════════════════════════
-  fsdrCtrl.io.start       := pipeline.io.fsdrStart
-  fsdrCtrl.io.config      := configRegs.io.config
-  pipeline.io.fsdrDone    := fsdrCtrl.io.done
-  pipeline.io.fsdrUseNarrow := fsdrCtrl.io.useNarrowSearch
-  pipeline.io.fsdrNarrowCands := fsdrCtrl.io.narrowCandidates
-
-  // FSDRController ↔ LSHHashUnit
-  lshHash.io.start := fsdrCtrl.io.hashStart
-  fsdrCtrl.io.hashDone   := lshHash.io.done
-  fsdrCtrl.io.hashResult := lshHash.io.signature
-
-  for (i <- 0 until ScarfConfig.LSHFeatureDim) {
-    lshHash.io.featureIn(i) := payloadFeatureVector(i)
-  }
-
-  // FSDRController ↔ FSDRCache
-  fsdrCache.io.lookupEn      := fsdrCtrl.io.cacheLookupEn
-  fsdrCache.io.lookupSig     := fsdrCtrl.io.cacheLookupSig
-  fsdrCache.io.hammingThresh := configRegs.io.config.fsdrHammingThresh
-  fsdrCtrl.io.cacheHit       := fsdrCache.io.hit
-  fsdrCtrl.io.cacheHitDepth  := fsdrCache.io.hitDepth
-
-  when(fsdrCtrl.io.start) {
-    fsdrLocalDepthSum := 0.U
-    fsdrLocalDepthCount := 0.U
-  }.elsewhen(fsdrCtrl.io.cacheInsertEn) {
-    fsdrLocalDepthSum := fsdrLocalDepthSum + fsdrCtrl.io.computedDepth
-    when(fsdrLocalDepthCount =/= 255.U) {
-      fsdrLocalDepthCount := fsdrLocalDepthCount + 1.U
-    }
-  }
-  fsdrCtrl.io.localDepthCount := fsdrLocalDepthCount
-  fsdrCtrl.io.localDepthMean := Mux(
-    fsdrLocalDepthCount === 0.U,
-    0.U,
-    (fsdrLocalDepthSum / fsdrLocalDepthCount)(ScarfConfig.DataWidth - 1, 0),
-  )
-  fsdrCtrl.io.featureInformative := !payloadFeatureAllSame
-
-  // The host may hold start high while polling.  Payload reads are started by
-  // TileLoad, not by start: each FSDR decision must observe its own exported
-  // feature vector and depth probe rather than replaying the first vector.
-  val startPrevious = RegNext(io.start, false.B)
-  val startPulse = io.start && !startPrevious
-  when(startPulse) {
-    payloadReadActive := false.B
-    payloadTileReady := false.B
-    payloadWorkGroupIndex := 0.U
-    payloadSAESRouteCursor := 0.U
-  }
-  when(pipeline.io.tilePayloadStart && configRegs.io.config.payloadValid) {
-    payloadWorkGroupIndex := pipeline.io.workGroupIndex
-    payloadReadCursor := configRegs.io.config.payloadFeatureOffset +
-      (pipeline.io.workGroupIndex << 9)
-    payloadReadRole := 0.U
-    payloadReadActive := configRegs.io.config.payloadFeatureBytes =/= 0.U &&
-      configRegs.io.config.payloadDepthBytes =/= 0.U
-    payloadTileReady := false.B
-    payloadFeatureWriteIndex := 0.U
-    payloadFeatureReference := 0.U
-    payloadFeatureAllSame := true.B
-    payloadSAESRouteValid := false.B
-  }
-  when(startPulse) {
-    fsdrNarrowCount := 0.U
-    fsdrFullCount := 0.U
-    saesL0Count := 0.U
-    saesL1Count := 0.U
-    saesFullCount := 0.U
-  }
-
-  when(fsdrCtrl.io.cacheInsertEn) {
-    when(fsdrCtrl.io.useNarrowSearch) { fsdrNarrowCount := fsdrNarrowCount + 1.U }
-      .otherwise { fsdrFullCount := fsdrFullCount + 1.U }
-  }
-  when(saesCtrl.io.done) {
-    switch(saesCtrl.io.level) {
-      is(SAESLevel.sL0) { saesL0Count := saesL0Count + 1.U }
-      is(SAESLevel.sL1) { saesL1Count := saesL1Count + 1.U }
-      is(SAESLevel.sFull) { saesFullCount := saesFullCount + 1.U }
-    }
-  }
-  io.fsdrNarrowCount := fsdrNarrowCount
-  io.fsdrFullCount := fsdrFullCount
-  io.saesL0Count := saesL0Count
-  io.saesL1Count := saesL1Count
-  io.saesFullCount := saesFullCount
-
-  fsdrCache.io.insertEn      := fsdrCtrl.io.cacheInsertEn
-  fsdrCache.io.insertSig     := fsdrCtrl.io.cacheInsertSig
-  fsdrCache.io.insertDepth   := fsdrCtrl.io.cacheInsertDepth
-
-  when((pipeline.io.state === PipeState.sS2_Regression ||
-        pipeline.io.state === PipeState.sS2_DepthHead) && mmcu.io.cWr) {
-    pixelCounter := pixelCounter + 1.U
-  }.elsewhen(pipeline.io.state === PipeState.sS2S3_TileLoad) {
-    pixelCounter := 0.U
-  }
-  fsdrCache.io.insertPixelX := pixelCounter % configRegs.io.config.tileSize
-  fsdrCache.io.insertPixelY := pixelCounter / configRegs.io.config.tileSize
-
-  // The depth cache must be populated from the same bound payload region
-  // that supplies the local-validity probe. TileBuffer carries pipeline
-  // intermediates and is not claim payload evidence.
-  fsdrCtrl.io.computedDepth := payloadDepthWord(ScarfConfig.DataWidth - 1, 0)
-  // The binding contract supplies one native feature vector per scheduled tile
-  // work group. One FSDR transaction owns exactly that vector; treating it as
-  // sixteen pixels would multiply latency without independent feature data.
-  fsdrCtrl.io.totalPixels := 1.U
-
-  // ═══════════════════════════════════════════════
-  // MMCU parameter wiring
-  // ═══════════════════════════════════════════════
-  // Execute the exported feature width through MMCU's native tile loops. A
-  // smaller simulation surrogate would undercharge the repeated Full CostVol
-  // passes relative to FSDR's one Narrow pass.
-  val saesSparseS3 = pipeline.io.state === PipeState.sS3_Refine ||
-    pipeline.io.state === PipeState.sS3_GaussHead
-  val retainedFeatureDim = ((configRegs.io.config.featureDim *
-    pipeline.io.saesRetainedDescriptors + 15.U) >> 4).pad(9)
-  val executionFeatureDim = Mux(
-    saesSparseS3 && configRegs.io.config.saesEnabled,
-    retainedFeatureDim,
-    configRegs.io.config.featureDim,
-  )
-  mmcu.io.inChannels  := executionFeatureDim.pad(10)
-  mmcu.io.outChannels := executionFeatureDim.pad(10)
-  mmcu.io.kernelSize  := 3.U
-  mmcu.io.stride      := 1.U
-  mmcu.io.M           := executionFeatureDim.pad(16)
-  mmcu.io.K           := executionFeatureDim.pad(16)
-  mmcu.io.N           := executionFeatureDim.pad(16)
-  mmcu.io.useBias     := true.B
-
-  // ═══════════════════════════════════════════════
-  // VectorALU wiring
-  // ═══════════════════════════════════════════════
-  vectorALU.io.op     := VectorOp.ADD
-  vectorALU.io.enable := pipeline.io.state === PipeState.sS2_CostVol ||
-                         pipeline.io.state === PipeState.sS3_Refine
-  for (i <- 0 until ScarfConfig.VectorALUWidth) {
-    vectorALU.io.a(i) := featureBuf.io.doutA
-    vectorALU.io.b(i) := featureBuf.io.doutB
-    vectorALU.io.c(i) := bilinear.io.results(i % ScarfConfig.BilinearChannels)
-  }
-
-  // Softmax interface: connect to depth regression logits from MMCU
-  vectorALU.io.smStart       := pipeline.io.state === PipeState.sS2_Regression
-  vectorALU.io.smLogitIn     := mmcu.io.cData(0)(ScarfConfig.DataWidth - 1, 0)
-  vectorALU.io.smCandidateIn := tileBuf.io.rdData(ScarfConfig.DataWidth - 1, 0)
-  vectorALU.io.smInValid     := mmcu.io.cWr
-  vectorALU.io.smNumElements := pipeline.io.costVolCandidates
-
-  // ═══════════════════════════════════════════════
-  // ActivationUnit wiring (receives MMCU output)
-  // ═══════════════════════════════════════════════
-  activation.io.dataIn  := mmcu.io.cData(0)(ScarfConfig.DataWidth - 1, 0)
-  activation.io.actType := ActivationType.RELU
-  activation.io.enable  := mmcu.io.cWr
-
-  // ═══════════════════════════════════════════════
-  // NormUnit wiring (receives ActivationUnit output, chained)
-  // ═══════════════════════════════════════════════
-  normUnit.io.start    := pipeline.io.state === PipeState.sS1_CNN ||
-                          pipeline.io.state === PipeState.sS1_Transformer
-  normUnit.io.normType := NormType.BATCH
-  normUnit.io.channels := executionFeatureDim.pad(10)
-  normUnit.io.groups   := configRegs.io.config.normGroups
-  normUnit.io.epsilon  := "h3C23D70A".U
-  normUnit.io.dataIn   := activation.io.dataOut
-  normUnit.io.gammaIn  := weightBuf.io.rdData(ScarfConfig.DataWidth - 1, 0)
-  normUnit.io.betaIn   := weightBuf.io.rdData(2 * ScarfConfig.DataWidth - 1, ScarfConfig.DataWidth)
-  normUnit.io.inValid  := activation.io.valid
-
-  // Post-processing data path signals (used by FeatureBuffer/TileBuffer)
-  val normActive = normUnit.io.busy
-  val normDataOut = normUnit.io.dataOut
-  val normOutValid = normUnit.io.outValid
-  val softmaxActive = vectorALU.io.smDone || (pipeline.io.state === PipeState.sS2_Regression)
-  val vectorALUResultValid = vectorALU.io.valid
-
-  // ═══════════════════════════════════════════════
-  // BilinearUnit wiring
-  // ═══════════════════════════════════════════════
-  bilinear.io.coordX := tileBuf.io.rdData(15, 0).asSInt
-  bilinear.io.coordY := tileBuf.io.rdData(31, 16).asSInt
-  bilinear.io.inH    := configRegs.io.config.imageH >> 2
-  bilinear.io.inW    := configRegs.io.config.imageW >> 2
-  for (i <- 0 until ScarfConfig.BilinearChannels) {
-    bilinear.io.taps00(i) := featureBuf.io.doutA
-    bilinear.io.taps01(i) := featureBuf.io.doutA
-    bilinear.io.taps10(i) := featureBuf.io.doutB
-    bilinear.io.taps11(i) := featureBuf.io.doutB
-  }
-
-  // ═══════════════════════════════════════════════
-  // GGU Array wiring
-  // ═══════════════════════════════════════════════
-  gguArray.io.shDegree := configRegs.io.config.shDegree
-  gguArray.io.fx := cameraFx
-  gguArray.io.fy := cameraFy
-  gguArray.io.cx := cameraCx
-  gguArray.io.cy := cameraCy
-  for (i <- 0 until 12) {
-    gguArray.io.extrinsics(i) := extrinsics(i)
-  }
-
-  // Camera parameter loading from DRAM
-  when(dramIF.io.axiRValid && pipeline.io.state === PipeState.sLoadConfig) {
-    when(cameraLoadCounter === 0.U) {
-      cameraFx := dramIF.io.axiRData(31, 0)
-      cameraFy := dramIF.io.axiRData(63, 32)
-      cameraCx := dramIF.io.axiRData(95, 64)
-      cameraCy := dramIF.io.axiRData(127, 96)
-      cameraLoadCounter := 1.U
-    }.elsewhen(cameraLoadCounter === 1.U) {
-      for (i <- 0 until 4) {
-        extrinsics(i) := dramIF.io.axiRData((i + 1) * 32 - 1, i * 32)
-      }
-      cameraLoadCounter := 2.U
-    }.elsewhen(cameraLoadCounter === 2.U) {
-      for (i <- 0 until 4) {
-        extrinsics(i + 4) := dramIF.io.axiRData((i + 1) * 32 - 1, i * 32)
-      }
-      cameraLoadCounter := 3.U
-    }.otherwise {
-      for (i <- 0 until 4) {
-        extrinsics(i + 8) := dramIF.io.axiRData((i + 1) * 32 - 1, i * 32)
-      }
-      cameraLoadCounter := 0.U
-    }
-  }
-
-  for (i <- 0 until ScarfConfig.GGUPECount) {
-    val pixelIdx = i.U
-    gguArray.io.pixelX(i)    := pixelIdx % configRegs.io.config.tileSize
-    gguArray.io.pixelY(i)    := pixelIdx / configRegs.io.config.tileSize
-    gguArray.io.depth(i)     := tileBuf.io.rdData(ScarfConfig.DataWidth - 1, 0)
-    gguArray.io.scaleX(i)    := featureBuf.io.doutA ^ payloadWord(ScarfConfig.DataWidth - 1, 0)
-    gguArray.io.scaleY(i)    := featureBuf.io.doutA ^ payloadWord(2 * ScarfConfig.DataWidth - 1, ScarfConfig.DataWidth)
-    gguArray.io.scaleZ(i)    := featureBuf.io.doutA ^ payloadWord(3 * ScarfConfig.DataWidth - 1, 2 * ScarfConfig.DataWidth)
-    gguArray.io.quatW(i)     := featureBuf.io.doutA
-    gguArray.io.quatX(i)     := featureBuf.io.doutA
-    gguArray.io.quatY(i)     := featureBuf.io.doutA
-    gguArray.io.quatZ(i)     := featureBuf.io.doutA
-    gguArray.io.opacityIn(i) := featureBuf.io.doutB ^ payloadWord(ScarfConfig.DataWidth - 1, 0)
-    for (j <- 0 until 75) {
-      gguArray.io.shIn(i)(j) := featureBuf.io.doutA
-    }
-  }
-
-  // ═══════════════════════════════════════════════
-  // WeightBuffer ↔ MMCU
-  // ═══════════════════════════════════════════════
-  weightBuf.io.rdAddr := mmcu.io.weightAddr(log2Ceil(ScarfConfig.WeightBufferBytes * 8 /
-    (ScarfConfig.PEArraySize * ScarfConfig.DataWidth)) - 1, 0)
+  // Feed MMCU operands from FeatureBuffer (A) and WeightBuffer (B)
+  // Each 256-bit SRAM word holds 16 x Q4.12 elements; tile across peArraySize lanes.
+  weightBuf.io.wrEn   := pipeCtrl.io.spmWrEn && pipeCtrl.io.spmBufSel === 0.U
+  weightBuf.io.wrAddr := pipeCtrl.io.spmAddr(weightBuf.addrBits - 1, 0)
+  weightBuf.io.wrData := pipeCtrl.io.spmWrData
   weightBuf.io.rdEn   := mmcu.io.busy
+  weightBuf.io.rdAddr := mmcu.io.bAddr(weightBuf.addrBits - 1, 0)
 
-  // DMA weight loading
-  when(dramIF.io.axiRValid && pipeline.io.state === PipeState.sLoadConfig && weightBeatCount < 6.U) {
-    weightAccumReg(weightBeatCount) := dramIF.io.axiRData
-    weightBeatCount := weightBeatCount + 1.U
+  featureBuf.io.bankSwap   := pipeCtrl.io.featSwap
+  featureBuf.io.compWrEn   := mmcu.io.cWr || normUnit.io.outValid || bilinear.io.valid || vectorALU.io.valid
+  featureBuf.io.compRdEn   := mmcu.io.busy || pipeCtrl.io.vecActive || pipeCtrl.io.bilActive
+  featureBuf.io.compAddr   := Mux(mmcu.io.cWr, mmcu.io.cAddr(featureBuf.addrBits - 1, 0),
+                                  mmcu.io.aAddr(featureBuf.addrBits - 1, 0))
+  val mmcuWrBeat = Cat((0 until p.elemsPerBeat).reverse.map(i =>
+    mmcu.io.cData(i % p.peArraySize).asUInt
+  ))
+  val bilBankSel = RegInit(false.B)
+  when(bilinear.io.valid) { bilBankSel := !bilBankSel }
+  val bilWrBeat = Cat((0 until p.elemsPerBeat).reverse.map(i =>
+    Mux(bilBankSel,
+      bilinear.io.results((i + p.elemsPerBeat) % p.bilinearChannels).asUInt,
+      bilinear.io.results(i % p.bilinearChannels).asUInt)
+  ))
+  val vecBankSel = RegInit(0.U(2.W))
+  when(vectorALU.io.valid) { vecBankSel := vecBankSel + 1.U }
+  val vecWrBeat = Cat((0 until p.elemsPerBeat).reverse.map { i =>
+    val laneMux = MuxLookup(vecBankSel, vectorALU.io.result(i).asUInt)(Seq(
+      0.U -> vectorALU.io.result(i).asUInt,
+      1.U -> vectorALU.io.result((i + 16) % p.vectorWidth).asUInt,
+      2.U -> vectorALU.io.result((i + 32) % p.vectorWidth).asUInt,
+      3.U -> vectorALU.io.result((i + 48) % p.vectorWidth).asUInt,
+    ))
+    Mux(i.U === 0.U && normUnit.io.outValid, normUnit.io.dataOut.asUInt,
+      Mux(i.U === 1.U && vectorALU.io.valid, vectorALU.io.redOut(15, 0), laneMux))
+  })
+  featureBuf.io.compWrData := Mux(mmcu.io.cWr, mmcuWrBeat, Mux(bilinear.io.valid, bilWrBeat, vecWrBeat))
+  featureBuf.io.dmaWrEn    := pipeCtrl.io.spmWrEn && pipeCtrl.io.spmBufSel === 1.U
+  featureBuf.io.dmaRdEn    := !pipeCtrl.io.spmWrEn
+  featureBuf.io.dmaAddr    := pipeCtrl.io.spmAddr(featureBuf.addrBits - 1, 0)
+  featureBuf.io.dmaWrData  := pipeCtrl.io.spmWrData
+
+  tileBuf.io.wrEn   := pipeCtrl.io.spmWrEn && pipeCtrl.io.spmBufSel === 2.U
+  tileBuf.io.wrAddr := pipeCtrl.io.spmAddr(tileBuf.addrBits - 1, 0)
+  tileBuf.io.wrData := pipeCtrl.io.spmWrData
+  tileBuf.io.rdEn   := !tileBuf.io.wrEn
+  tileBuf.io.rdAddr := pipeCtrl.io.spmAddr(tileBuf.addrBits - 1, 0)
+
+  // Registered SRAM read-data pipeline stages isolate 28 nm DP-SRAM Q-pin access time
+  // from VectorALU, NormUnit, and AXI4 DMA_STORE output delay for clean 1 GHz top closure!
+  val spmRdDataReg  = RegNext(Mux(pipeCtrl.io.spmBufSel === 2.U, tileBuf.io.rdData, featureBuf.io.dmaRdData), 0.U(p.axiDataWidth.W))
+  val featCompRdReg = RegNext(featureBuf.io.compRdData, 0.U(p.axiDataWidth.W))
+  val weightRdReg   = RegNext(weightBuf.io.rdData, 0.U(p.axiDataWidth.W))
+  val tileRdReg     = RegNext(tileBuf.io.rdData, 0.U(p.axiDataWidth.W))
+
+  pipeCtrl.io.spmRdData := spmRdDataReg
+
+  for (i <- 0 until p.peArraySize) {
+    val lane = i % p.elemsPerBeat
+    mmcu.io.aData(i)    := featureBuf.io.compRdData((lane + 1) * 16 - 1, lane * 16).asSInt
+    mmcu.io.bData(i)    := weightBuf.io.rdData((lane + 1) * 16 - 1, lane * 16).asSInt
+    mmcu.io.biasData(i) := weightBuf.io.rdData((lane + 1) * 16 - 1, lane * 16).asSInt
   }
 
-  weightBuf.io.wrAddr := dmaOffset(log2Ceil(ScarfConfig.WeightBufferBytes * 8 /
-    (ScarfConfig.PEArraySize * ScarfConfig.DataWidth)) - 1, 0)
-  weightBuf.io.wrData := Cat(weightAccumReg.reverse)
-  weightBuf.io.wrEn   := weightBeatCount === 6.U
+  // ═══════════════════════════════════════════════════
+  // Shared BilinearUnit, VectorALU, NormUnit Wiring
+  // ═══════════════════════════════════════════════════
+  bilinear.io.enable  := tileEngine.io.bilEnable || pipeCtrl.io.bilActive
+  bilinear.io.coordX  := tileEngine.io.bilCoordX
+  bilinear.io.coordY  := tileEngine.io.bilCoordY
+  bilinear.io.taps00  := tileEngine.io.bilTaps00
+  bilinear.io.taps01  := tileEngine.io.bilTaps01
+  bilinear.io.taps10  := tileEngine.io.bilTaps10
+  bilinear.io.taps11  := tileEngine.io.bilTaps11
+  tileEngine.io.bilValid   := bilinear.io.valid
+  tileEngine.io.bilResults := bilinear.io.results
 
-  when(weightBuf.io.wrEn) {
-    weightBeatCount := 0.U
-    dmaOffset := dmaOffset + 1.U
+  vectorALU.io.enable        := pipeCtrl.io.vecActive
+  vectorALU.io.op            := pipeCtrl.io.vecOp
+  for (i <- 0 until p.vectorWidth) {
+    val lane = i % p.elemsPerBeat
+    vectorALU.io.a(i) := featCompRdReg((lane + 1) * 16 - 1, lane * 16).asSInt
+    vectorALU.io.b(i) := tileRdReg((lane + 1) * 16 - 1, lane * 16).asSInt
+    vectorALU.io.c(i) := weightRdReg((lane + 1) * 16 - 1, lane * 16).asSInt
   }
+  vectorALU.io.smStart       := tileEngine.io.smStart
+  vectorALU.io.smNumCands    := tileEngine.io.smNumCands
+  vectorALU.io.smInValid     := tileEngine.io.smInValid
+  vectorALU.io.smLogitIn     := tileEngine.io.smLogitIn
+  vectorALU.io.smDepthCandIn := tileEngine.io.smDepthCandIn
+  tileEngine.io.smPass       := vectorALU.io.smPass
+  tileEngine.io.smDone       := vectorALU.io.smDone
+  tileEngine.io.smDepthOut   := vectorALU.io.smDepthOut
 
-  // MMCU data from WeightBuffer and FeatureBuffer
-  for (i <- 0 until ScarfConfig.PEArraySize) {
-    mmcu.io.bData(i) := weightBuf.io.rdData((i + 1) * ScarfConfig.DataWidth - 1, i * ScarfConfig.DataWidth)
-    mmcu.io.aData(i) := featureBuf.io.doutA ^ payloadWord(ScarfConfig.DataWidth - 1, 0)
-    mmcu.io.biasData(i) := weightBuf.io.rdData((i + 1) * ScarfConfig.DataWidth - 1, i * ScarfConfig.DataWidth)
-  }
+  normUnit.io.start    := pipeCtrl.io.vecActive && !normUnit.io.busy
+  normUnit.io.normType := NormType.nLayer
+  normUnit.io.length   := p.lshFeatureDim.U
+  normUnit.io.inValid  := pipeCtrl.io.vecActive
+  normUnit.io.dataIn   := featCompRdReg(15, 0).asSInt
+  normUnit.io.gammaIn  := weightRdReg(15, 0).asSInt
+  normUnit.io.betaIn   := weightRdReg(31, 16).asSInt
 
-  // ═══════════════════════════════════════════════
-  // FeatureBuffer wiring (dual-port ping-pong)
-  // ═══════════════════════════════════════════════
-  val fbAddrBits = log2Ceil(ScarfConfig.FeatureBufferBytes * 8 / ScarfConfig.DataWidth)
+  // ═══════════════════════════════════════════════════
+  // GGU Array Wiring (SRAM-Backed Asynchronous Overlap with S2/S3!)
+  // ═══════════════════════════════════════════════════
+  gguArray.io.descWrEn   := tileEngine.io.gguDescWrEn
+  gguArray.io.descWrSlot := tileEngine.io.gguDescWrSlot
+  gguArray.io.descWrData := tileEngine.io.gguDescWrData
+  gguArray.io.jobIn      <> tileEngine.io.gguJobOut
+  gguArray.io.invFx      := cfg.camInvFx
+  gguArray.io.invFy      := cfg.camInvFy
+  gguArray.io.cx         := cfg.camCx
+  gguArray.io.cy         := cfg.camCy
+  gguArray.io.extrinsics := cfg.camExtrinsics
 
-  val fbWriteAddr = RegInit(0.U(fbAddrBits.W))
-  when(normOutValid || vectorALUResultValid) { fbWriteAddr := fbWriteAddr + 1.U }
-  .elsewhen(pipeline.io.state === PipeState.sS2S3_TileLoad) { fbWriteAddr := 0.U }
+  // ═══════════════════════════════════════════════════
+  // AXI4 Read & Write Arbitration
+  // ═══════════════════════════════════════════════════
+  // Read: TileEngine owns DRAM read while active; registered ownership breaks the
+  // tileEngine/state -> rdData.valid combinational loop for clean 1 GHz top closure!
+  val tileOwnsRd = RegNext(tileEngine.io.busy, false.B)
+  dramIF.io.rdCmd.valid := Mux(tileOwnsRd, tileEngine.io.rdCmd.valid, pipeCtrl.io.rdCmd.valid)
+  dramIF.io.rdCmd.bits  := Mux(tileOwnsRd, tileEngine.io.rdCmd.bits, pipeCtrl.io.rdCmd.bits)
+  tileEngine.io.rdCmd.ready := tileOwnsRd && dramIF.io.rdCmd.ready
+  pipeCtrl.io.rdCmd.ready   := !tileOwnsRd && dramIF.io.rdCmd.ready
 
-  featureBuf.io.addrA := Mux(normOutValid || vectorALUResultValid,
-    fbWriteAddr,
-    Mux(mmcu.io.cWr,
-      mmcu.io.cAddr(fbAddrBits - 1, 0),
-      mmcu.io.aAddr(fbAddrBits - 1, 0)))
-  featureBuf.io.dinA := Mux(normOutValid,
-    normDataOut,
-    Mux(vectorALUResultValid,
-      vectorALU.io.result(0),
-      Mux(mmcu.io.busy, mmcu.io.cData(0)(ScarfConfig.DataWidth - 1, 0), 0.U)))
-  featureBuf.io.wenA := mmcu.io.cWr || normOutValid || vectorALUResultValid
-  featureBuf.io.renA := mmcu.io.busy || bilinear.io.busy
+  tileEngine.io.rdData.valid := tileOwnsRd && dramIF.io.rdData.valid
+  tileEngine.io.rdData.bits  := dramIF.io.rdData.bits
+  pipeCtrl.io.rdData.valid   := !tileOwnsRd && dramIF.io.rdData.valid
+  pipeCtrl.io.rdData.bits    := dramIF.io.rdData.bits
+  dramIF.io.rdData.ready     := Mux(tileOwnsRd, tileEngine.io.rdData.ready, pipeCtrl.io.rdData.ready)
 
-  featureBuf.io.addrB := Mux(mmcu.io.busy,
-    mmcu.io.bAddr(fbAddrBits - 1, 0),
-    bilinear.io.coordY.asUInt.pad(fbAddrBits)(fbAddrBits - 1, 0))
-  featureBuf.io.dinB  := 0.U
-  featureBuf.io.wenB  := false.B
-  featureBuf.io.renB  := mmcu.io.busy || bilinear.io.busy
+  // Write: Full AXI4 burst arbitration between GGUArray streaming writebacks
+  // and PipelineController DMA_STORE.
+  val sWrArbIdle :: sWrArbGGU :: sWrArbPipe :: Nil = Enum(3)
+  val wrArbState = RegInit(sWrArbIdle)
 
-  featureBuf.io.bankSwap := pipeline.io.state === PipeState.sS2S3_TileLoad
+  dramIF.io.wrCmd.valid    := false.B
+  dramIF.io.wrCmd.bits     := DontCare
+  dramIF.io.wrBeat.valid   := false.B
+  dramIF.io.wrBeat.bits    := DontCare
+  pipeCtrl.io.wrCmd.ready  := false.B
+  pipeCtrl.io.wrBeat.ready := false.B
+  gguArray.io.wbCmdReady   := false.B
+  gguArray.io.wbReady      := false.B
 
-  // ═══════════════════════════════════════════════
-  // TileBuffer wiring
-  // ═══════════════════════════════════════════════
-  val tbAddrBits = log2Ceil(ScarfConfig.TileBufferBytes * 8 / ScarfConfig.AccWidth)
-
-  val smDepthValid = vectorALU.io.smOutValid && pipeline.io.state === PipeState.sS2_Regression
-  tileBuf.io.wrAddr := Mux(smDepthValid,
-    pixelCounter.pad(tbAddrBits)(tbAddrBits - 1, 0),
-    mmcu.io.cAddr(tbAddrBits - 1, 0))
-  tileBuf.io.wrData := Mux(smDepthValid,
-    vectorALU.io.smDepthOut,
-    mmcu.io.cData(0))
-  tileBuf.io.wrEn := smDepthValid ||
-    (mmcu.io.cWr && (pipeline.io.state === PipeState.sS2_DepthHead ||
-                     pipeline.io.state === PipeState.sS3_GaussHead))
-  tileBuf.io.rdAddr := pixelCounter.pad(tbAddrBits)(tbAddrBits - 1, 0)
-  tileBuf.io.rdEn   := pipeline.io.state === PipeState.sS3_Refine ||
-                       pipeline.io.state === PipeState.sS3_GaussHead ||
-                       pipeline.io.gguStart
-
-  // ═══════════════════════════════════════════════
-  // DRAM Interface → AXI4 external pins
-  // ═══════════════════════════════════════════════
-  // Read only the validated, claim-critical tensor ranges. Each request is one
-  // 128-bit beat; the harness pads the final partial beat with zeros.
-  val payloadHasSAESRoute = configRegs.io.config.payloadSAESRouteBytes =/= 0.U
-  val payloadRangeOffset = MuxLookup(payloadReadRole, configRegs.io.config.payloadFeatureOffset)(Seq(
-    0.U -> (configRegs.io.config.payloadFeatureOffset + (payloadWorkGroupIndex << 9)),
-    1.U -> (configRegs.io.config.payloadDepthOffset + (payloadWorkGroupIndex << 4)),
-    2.U -> configRegs.io.config.payloadCandidateOffset,
-    3.U -> configRegs.io.config.payloadProbabilityOffset,
-    4.U -> (configRegs.io.config.payloadSAESRouteOffset + payloadSAESRouteCursor),
-  ))
-  val payloadRangeBytes = MuxLookup(payloadReadRole, configRegs.io.config.payloadFeatureBytes)(Seq(
-    0.U -> configRegs.io.config.payloadFeatureBytes,
-    1.U -> configRegs.io.config.payloadDepthBytes,
-    2.U -> configRegs.io.config.payloadCandidateBytes,
-    3.U -> configRegs.io.config.payloadProbabilityBytes,
-    4.U -> 1.U,
-  ))
-  // FSDR consumes one 128-element FP32 feature vector, converted at the DMA
-  // boundary to its FP16 datapath format; the depth candidate
-  // and probability roles provide one probe beat each for the bound decision.
-  // This avoids placing unconsumed dense intermediate volumes on the timing
-  // path while retaining observable coverage for every claim-critical role.
-  val payloadRequiredBytes = MuxLookup(payloadReadRole, 16.U(32.W))(Seq(
-    0.U -> 512.U(32.W),
-    4.U -> 1.U(32.W),
-  ))
-  val payloadReadBytes = Mux(
-    payloadRangeBytes < payloadRequiredBytes,
-    payloadRangeBytes,
-    payloadRequiredBytes,
-  )
-  val payloadNextRangeOffset = MuxLookup(payloadReadRole, configRegs.io.config.payloadProbabilityOffset)(Seq(
-    0.U -> (configRegs.io.config.payloadDepthOffset + (payloadWorkGroupIndex << 4)),
-    1.U -> Mux(
-      payloadWorkGroupIndex =/= 0.U && payloadHasSAESRoute,
-      configRegs.io.config.payloadSAESRouteOffset + payloadSAESRouteCursor,
-      configRegs.io.config.payloadCandidateOffset,
-    ),
-    2.U -> configRegs.io.config.payloadProbabilityOffset,
-    3.U -> (configRegs.io.config.payloadSAESRouteOffset + payloadSAESRouteCursor),
-    4.U -> (configRegs.io.config.payloadSAESRouteOffset + payloadSAESRouteCursor),
-  ))
-  val payloadNextReadRole = MuxLookup(payloadReadRole, 4.U(3.W))(Seq(
-    0.U -> 1.U(3.W),
-    1.U -> Mux(
-      payloadWorkGroupIndex =/= 0.U && payloadHasSAESRoute,
-      4.U(3.W),
-      2.U(3.W),
-    ),
-    2.U -> 3.U(3.W),
-    3.U -> Mux(payloadHasSAESRoute, 4.U(3.W), 3.U(3.W)),
-    4.U -> 4.U(3.W),
-  ))
-  val payloadRangeEnd = payloadRangeOffset + payloadReadBytes
-  val payloadReadValid = configRegs.io.config.payloadValid &&
-    configRegs.io.config.payloadTensorCount =/= 0.U && payloadReadActive
-  dramIF.io.readReq.valid       := (pipeline.io.state === PipeState.sLoadConfig) || payloadReadValid
-  dramIF.io.readReq.bits.addr   := configRegs.io.config.payloadBase + payloadReadCursor
-  dramIF.io.readReq.bits.burstLen := 0.U
-  dramIF.io.readResp.ready      := true.B
-
-  when(dramIF.io.readResp.valid) {
-    payloadWord := dramIF.io.readResp.bits.data
-      when(payloadReadActive) {
-      when(payloadReadRole === 0.U &&
-          payloadReadCursor < configRegs.io.config.payloadFeatureOffset +
-            (payloadWorkGroupIndex << 9) + 512.U &&
-          payloadFeatureWriteIndex <= 124.U) {
-        // The exported mechanism tensors are FP32.  The LSH datapath is FP16;
-        // retain the IEEE sign/exponent and leading fraction bits at this
-        // explicit precision boundary instead of treating each FP32 half-word
-        // as a separate feature.
-        for (i <- 0 until 4) {
-          val fp32 = dramIF.io.readResp.bits.data((i + 1) * 32 - 1, i * 32)
-          val exponent = fp32(30, 23)
-          val fp16Exponent = Mux(exponent <= 112.U, 0.U(5.W),
-            Mux(exponent >= 143.U, 31.U(5.W), (exponent - 112.U)(4, 0)))
-          val fp16Fraction = Mux(exponent <= 112.U, 0.U(10.W), fp32(22, 13))
-          payloadFeatureVector(payloadFeatureWriteIndex + i.U) :=
-            Cat(fp32(31), fp16Exponent, fp16Fraction)
+  switch(wrArbState) {
+    is(sWrArbIdle) {
+      when(gguArray.io.wbCmdValid) {
+        dramIF.io.wrCmd.valid         := true.B
+        dramIF.io.wrCmd.bits.addr     := gguArray.io.wbCmdAddr
+        dramIF.io.wrCmd.bits.burstLen := gguArray.io.wbCmdLen
+        gguArray.io.wbCmdReady        := dramIF.io.wrCmd.ready
+        when(dramIF.io.wrCmd.fire) {
+          wrArbState := sWrArbGGU
         }
-        val firstWord = dramIF.io.readResp.bits.data(31, 0)
-        val beatIsConstant = (0 until 4).map { i =>
-          dramIF.io.readResp.bits.data((i + 1) * 32 - 1, i * 32) === firstWord
-        }.reduce(_ && _)
-        when(payloadFeatureWriteIndex === 0.U) {
-          payloadFeatureReference := firstWord
-          payloadFeatureAllSame := beatIsConstant
-        }.otherwise {
-          val matchesReference = (0 until 4).map { i =>
-            dramIF.io.readResp.bits.data((i + 1) * 32 - 1, i * 32) === payloadFeatureReference
-          }.reduce(_ && _)
-          payloadFeatureAllSame := payloadFeatureAllSame && matchesReference
+      }.elsewhen(pipeCtrl.io.wrCmd.valid) {
+        dramIF.io.wrCmd.valid   := true.B
+        dramIF.io.wrCmd.bits    := pipeCtrl.io.wrCmd.bits
+        pipeCtrl.io.wrCmd.ready := dramIF.io.wrCmd.ready
+        when(dramIF.io.wrCmd.fire) {
+          wrArbState := sWrArbPipe
         }
-        payloadFeatureWriteIndex := payloadFeatureWriteIndex + 4.U
       }
-      when(payloadReadRole === 1.U &&
-          payloadReadCursor < configRegs.io.config.payloadDepthOffset + 16.U) {
-        payloadDepthWord := dramIF.io.readResp.bits.data(ScarfConfig.AccWidth - 1, 0)
+    }
+
+    is(sWrArbGGU) {
+      dramIF.io.wrBeat.valid     := gguArray.io.wbValid
+      dramIF.io.wrBeat.bits.data := gguArray.io.wbData
+      dramIF.io.wrBeat.bits.last := gguArray.io.wbLast
+      gguArray.io.wbReady        := dramIF.io.wrBeat.ready
+      when(dramIF.io.wrBeat.fire && gguArray.io.wbLast) {
+        wrArbState := sWrArbIdle
       }
-      when(payloadReadRole === 4.U) {
-        payloadSAESRouteCode := dramIF.io.readResp.bits.data(1, 0)
-        payloadSAESRouteValid := dramIF.io.readResp.bits.data(7, 2) === 0.U
-      }
-      when(payloadReadCursor + 16.U >= payloadRangeEnd) {
-        when(payloadReadRole === 4.U ||
-            (payloadReadRole === 3.U && !payloadHasSAESRoute) ||
-            (payloadReadRole === 1.U && payloadWorkGroupIndex =/= 0.U && !payloadHasSAESRoute)) {
-          payloadReadActive := false.B
-          payloadTileReady := true.B
-          when(payloadReadRole === 4.U) {
-            payloadSAESRouteCursor := Mux(
-              payloadSAESRouteCursor + 1.U >= configRegs.io.config.payloadSAESRouteBytes,
-              0.U,
-              payloadSAESRouteCursor + 1.U,
-            )
-          }
-        }.otherwise {
-          payloadReadRole := payloadNextReadRole
-          payloadReadCursor := payloadNextRangeOffset
-        }
-      }.otherwise {
-        payloadReadCursor := payloadReadCursor + 16.U
+    }
+
+    is(sWrArbPipe) {
+      dramIF.io.wrBeat.valid   := pipeCtrl.io.wrBeat.valid
+      dramIF.io.wrBeat.bits    := pipeCtrl.io.wrBeat.bits
+      pipeCtrl.io.wrBeat.ready := dramIF.io.wrBeat.ready
+      when(dramIF.io.wrBeat.fire && pipeCtrl.io.wrBeat.bits.last) {
+        wrArbState := sWrArbIdle
       }
     }
   }
 
-  dramIF.io.writeReq.valid        := pipeline.io.state === PipeState.sS2S3_NextTile && gguArray.io.done
-  dramIF.io.writeReq.bits.addr    := dramOutputBase + (pixelCounter << 4)
-  dramIF.io.writeReq.bits.data    := Cat(gguArray.io.opacityOut(0),
-    gguArray.io.cov(0)(0), gguArray.io.posZ(0), gguArray.io.posX(0))
-  dramIF.io.writeReq.bits.burstLen := 0.U
+  io.axi <> dramIF.io.axi
 
-  io.axiArAddr  := dramIF.io.axiArAddr
-  io.axiArLen   := dramIF.io.axiArLen
-  io.axiArValid := dramIF.io.axiArValid
-  dramIF.io.axiArReady := io.axiArReady
-  dramIF.io.axiRData   := io.axiRData
-  dramIF.io.axiRValid  := io.axiRValid
-  io.axiRReady  := dramIF.io.axiRReady
-  dramIF.io.axiRLast   := io.axiRLast
-  io.axiAwAddr  := dramIF.io.axiAwAddr
-  io.axiAwLen   := dramIF.io.axiAwLen
-  io.axiAwValid := dramIF.io.axiAwValid
-  dramIF.io.axiAwReady := io.axiAwReady
-  io.axiWData   := dramIF.io.axiWData
-  io.axiWValid  := dramIF.io.axiWValid
-  dramIF.io.axiWReady  := io.axiWReady
-  io.axiWLast   := dramIF.io.axiWLast
+  // ═══════════════════════════════════════════════════
+  // Hardware Performance & Mechanism Counters (1 GHz Carry-Pipelined 32+32b)
+  // ═══════════════════════════════════════════════════
+  val perfClearR = RegNext(configRegs.io.startPulse, false.B)
+  val perfBusyR  = RegNext(pipeCtrl.io.busy, false.B)
+  val perfStgR   = RegNext(pipeCtrl.io.activeStage, StageTag.S1)
+
+  val evMmcuBusyR   = RegNext(pipeCtrl.io.busy && mmcu.io.busy, false.B)
+  val evMmcuActR    = RegNext(pipeCtrl.io.busy && mmcu.io.activeCompute, false.B)
+  val evGguBusyR    = RegNext(pipeCtrl.io.busy && gguArray.io.busy, false.B)
+  val evGguOvR      = RegNext(pipeCtrl.io.busy && gguArray.io.busy && pipeCtrl.io.activeStage =/= StageTag.S4, false.B)
+  val evRdBeatR     = RegNext(pipeCtrl.io.busy && dramIF.io.rdBeatFire, false.B)
+  val evWrBeatR     = RegNext(pipeCtrl.io.busy && dramIF.io.wrBeatFire, false.B)
+  val evStallR      = RegNext(pipeCtrl.io.busy && dramIF.io.stallCycle, false.B)
+  val evFsdrQryR    = RegNext(pipeCtrl.io.busy && tileEngine.io.incFsdrQuery, false.B)
+  val evFsdrHitR    = RegNext(pipeCtrl.io.busy && tileEngine.io.incFsdrHit, false.B)
+  val evFsdrMissR   = RegNext(pipeCtrl.io.busy && tileEngine.io.incFsdrMiss, false.B)
+  val evFsdrRejR    = RegNext(pipeCtrl.io.busy && tileEngine.io.incFsdrLocalReject, false.B)
+  val evCandsFullR  = RegNext(Mux(pipeCtrl.io.busy, tileEngine.io.addFsdrCandsFull, 0.U(8.W)), 0.U(8.W))
+  val evCandsExecR  = RegNext(Mux(pipeCtrl.io.busy, tileEngine.io.addFsdrCandsExec, 0.U(8.W)), 0.U(8.W))
+  val evSaesTileR   = RegNext(pipeCtrl.io.busy && tileEngine.io.incSaesTile, false.B)
+  val evSaesL0R     = RegNext(pipeCtrl.io.busy && tileEngine.io.incSaesL0, false.B)
+  val evSaesL1R     = RegNext(pipeCtrl.io.busy && tileEngine.io.incSaesL1, false.B)
+  val evSaesFullR   = RegNext(pipeCtrl.io.busy && tileEngine.io.incSaesFull, false.B)
+  val evGaussBaseR  = RegNext(Mux(pipeCtrl.io.busy, tileEngine.io.addGaussBaseline, 0.U(6.W)), 0.U(6.W))
+  val evGaussEmitR  = RegNext(Mux(pipeCtrl.io.busy, tileEngine.io.addGaussEmitted, 0.U(6.W)), 0.U(6.W))
+
+  // 2-stage carry-pipelined 64-bit counter (strictly 32-bit add/cycle -> ~0.35 ns @ 28 nm SSG!)
+  def counter64(clear: Bool, inc: UInt): UInt = {
+    val lo    = RegInit(0.U(32.W))
+    val hi    = RegInit(0.U(32.W))
+    val carry = RegInit(false.B)
+    when(clear) {
+      lo    := 0.U
+      hi    := 0.U
+      carry := false.B
+    }.otherwise {
+      val sum = lo +& inc
+      lo    := sum(31, 0)
+      carry := sum(32)
+      hi    := hi + carry
+    }
+    Cat(hi, lo)
+  }
+
+  def counter32(clear: Bool, inc: UInt): UInt = {
+    val r = RegInit(0.U(32.W))
+    when(clear) { r := 0.U }.otherwise { r := r + inc }
+    r
+  }
+
+  val perf = Wire(new PerfCounters)
+  perf.totalCycles         := counter64(perfClearR, perfBusyR.asUInt)
+  perf.s1Cycles            := counter64(perfClearR, (perfBusyR && perfStgR === StageTag.S1).asUInt)
+  perf.s2Cycles            := counter64(perfClearR, (perfBusyR && perfStgR === StageTag.S2).asUInt)
+  perf.s3Cycles            := counter64(perfClearR, (perfBusyR && perfStgR === StageTag.S3).asUInt)
+  perf.s4TailCycles        := counter64(perfClearR, (perfBusyR && perfStgR === StageTag.S4).asUInt)
+  perf.mmcuBusyS1          := counter64(perfClearR, (evMmcuBusyR && perfStgR === StageTag.S1).asUInt)
+  perf.mmcuBusyS2          := counter64(perfClearR, (evMmcuBusyR && perfStgR === StageTag.S2).asUInt)
+  perf.mmcuBusyS3          := counter64(perfClearR, (evMmcuBusyR && perfStgR === StageTag.S3).asUInt)
+  perf.mmcuActiveS1        := counter64(perfClearR, (evMmcuActR && perfStgR === StageTag.S1).asUInt)
+  perf.mmcuActiveS2        := counter64(perfClearR, (evMmcuActR && perfStgR === StageTag.S2).asUInt)
+  perf.mmcuActiveS3        := counter64(perfClearR, (evMmcuActR && perfStgR === StageTag.S3).asUInt)
+  perf.gguActiveCycles     := counter64(perfClearR, evGguBusyR.asUInt)
+  perf.gguOverlappedCycles := counter64(perfClearR, evGguOvR.asUInt)
+  perf.dramReadBeats       := counter64(perfClearR, evRdBeatR.asUInt)
+  perf.dramWriteBeats      := counter64(perfClearR, evWrBeatR.asUInt)
+  perf.dramStallCycles     := counter64(perfClearR, evStallR.asUInt)
+  perf.fsdrQueries         := counter32(perfClearR, evFsdrQryR.asUInt)
+  perf.fsdrHits            := counter32(perfClearR, evFsdrHitR.asUInt)
+  perf.fsdrMisses          := counter32(perfClearR, evFsdrMissR.asUInt)
+  perf.fsdrLocalRejects    := counter32(perfClearR, evFsdrRejR.asUInt)
+  perf.fsdrCandsFull       := counter64(perfClearR, evCandsFullR)
+  perf.fsdrCandsExec       := counter64(perfClearR, evCandsExecR)
+  perf.saesTilesTotal      := counter32(perfClearR, evSaesTileR.asUInt)
+  perf.saesL0Tiles         := counter32(perfClearR, evSaesL0R.asUInt)
+  perf.saesL1Tiles         := counter32(perfClearR, evSaesL1R.asUInt)
+  perf.saesFullTiles       := counter32(perfClearR, evSaesFullR.asUInt)
+  perf.gaussiansBaseline   := counter32(perfClearR, evGaussBaseR)
+  perf.gaussiansEmitted    := counter32(perfClearR, evGaussEmitR)
+
+  configRegs.io.perf := perf
 }

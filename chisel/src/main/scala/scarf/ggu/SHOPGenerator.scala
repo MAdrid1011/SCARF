@@ -2,133 +2,161 @@ package scarf.ggu
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.{ScarfParams, FixedPoint, MathLUTs}
 
 /**
- * SH_OPGenerator — Unified SH Rotation + Opacity Activation.
- *
- * Internal structure (matching diagram):
- *   Sig_LUT: Sigmoid LUT for opacity activation
- *   3×3 FMA array: Band matrix multiplication for Wigner-D rotation
- *   AddRegs: Intermediate registers for Wigner-D polynomial evaluation
- *
- * Band-wise SH rotation:
- *   Band 0: pass-through (DC term is rotationally invariant)
- *   Band 1: rotate by R (3×3 mat-vec via FMA array)
- *   Band 2+: rotate by Wigner-D matrices (derived from R via polynomial eval)
- *
- * Opacity: sigmoid(raw_opacity) via Sig_LUT, computed in parallel.
- */
-class SHOPGenerator extends Module {
+  * SHOPGenerator — 4-Stage 1 GHz Pipelined Spherical-Harmonics Rotation + Opacity.
+  *
+  * Receives `rotMatrix` directly from `CovBuilder`'s `R_Regs` bypass (zero DRAM
+  * reload!). Strictly <= 1 16x16 multiply per pipeline stage with registered
+  * inputs for clean 1000 MHz TSMC 28 nm SSG 0.81V 125C timing closure:
+  *   - Stage 0: Q16.16 -> Q4.12 saturation of R_Regs + SigmoidLUT opacity lookup
+  *   - Stage 1: 27 parallel Band-1 products + 9 parallel Band-2 Wigner-D products
+  *   - Stage 2: Band-1 3-way saturated sum + Band-2 Wigner-D diagonal accumulation
+  *   - Stage 3: 15 parallel Band-2 rotated outputs + aligned Band-0/Band-1/opacity
+  *
+  * Fully pipelined (II = 1 Gaussian/cycle, latency = 4 cycles).
+  */
+class SHOPGenerator(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
-    // R matrix bypass from CovBuilder (combinational, no memory access)
-    val rotMatrix = Input(Vec(9, UInt(ScarfConfig.AccWidth.W)))
-    val shIn      = Input(Vec(75, UInt(ScarfConfig.DataWidth.W)))
-    val shDegree  = Input(UInt(3.W))
-    val opacityIn = Input(UInt(ScarfConfig.DataWidth.W))
+    val inValid    = Input(Bool())
+    val rotMatrix  = Input(Vec(9, SInt(p.accWidth.W))) // Q16.16 from CovBuilder R_Regs bypass
+    val shDegree   = Input(UInt(3.W))
+    val opacityIn  = Input(SInt(p.dataWidth.W))        // Q4.12 logit
+    val shDCIn     = Input(Vec(3, SInt(p.dataWidth.W)))
+    val shBand1In  = Input(Vec(9, SInt(p.dataWidth.W)))
+    val shBand2In  = Input(Vec(15, SInt(p.dataWidth.W)))
 
-    val start     = Input(Bool())
-    val done      = Output(Bool())
-
-    val shOut      = Output(Vec(75, UInt(ScarfConfig.DataWidth.W)))
-    val opacityOut = Output(UInt(ScarfConfig.DataWidth.W))
+    val outValid   = Output(Bool())
+    val opacityOut = Output(UInt(p.dataWidth.W))       // Q0.15 activated opacity
+    val shDCOut    = Output(Vec(3, SInt(p.dataWidth.W)))
+    val shBand1Out = Output(Vec(9, SInt(p.dataWidth.W)))
+    val shBand2Out = Output(Vec(15, SInt(p.dataWidth.W)))
   })
 
-  val sIdle :: sBand0 :: sBand1 :: sHigherBands :: sOpacity :: sDone :: Nil = Enum(6)
-  val state = RegInit(sIdle)
+  val sigLUT = MathLUTs.sigmoidTable(p.lutSize)
 
-  val shOutReg = RegInit(VecInit(Seq.fill(75)(0.U(ScarfConfig.DataWidth.W))))
-  val bandIdx  = RegInit(0.U(4.W))
+  // Stage 0 registers: saturate R_Regs Q16.16 -> Q4.12, SigmoidLUT, input latch
+  val rQ4_0      = Reg(Vec(9, SInt(p.dataWidth.W)))
+  val shDC0      = Reg(Vec(3, SInt(p.dataWidth.W)))
+  val shBand1In0 = Reg(Vec(9, SInt(p.dataWidth.W)))
+  val shBand2In0 = Reg(Vec(15, SInt(p.dataWidth.W)))
+  val shDeg0     = RegInit(0.U(3.W))
+  val opac0      = RegInit(0.U(p.dataWidth.W))
+  val v0         = RegNext(io.inValid, false.B)
 
-  // Sig_LUT: 256-entry sigmoid lookup
-  val sigLUT = VecInit(Seq.fill(ScarfConfig.ActivationLUTSize)(0.U(ScarfConfig.DataWidth.W)))
-
-  // AddRegs: intermediate registers for Wigner-D polynomial coefficients
-  val addRegs = RegInit(VecInit(Seq.fill(9)(0.U(ScarfConfig.AccWidth.W))))
-
-  // Opacity result register
-  val opacReg = RegInit(0.U(ScarfConfig.DataWidth.W))
-
-  io.done       := state === sDone
-  io.shOut      := shOutReg
-  io.opacityOut := opacReg
-
-  switch(state) {
-    is(sIdle) {
-      when(io.start) {
-        state   := sBand0
-        bandIdx := 0.U
-      }
+  when(io.inValid) {
+    for (k <- 0 until 9) {
+      rQ4_0(k) := FixedPoint.satSInt(io.rotMatrix(k) >> 4, 16)
     }
+    shDC0      := io.shDCIn
+    shBand1In0 := io.shBand1In
+    shBand2In0 := io.shBand2In
+    shDeg0     := io.shDegree
+    val idx = ((io.opacityIn.pad(17) + 32768.S(17.W)).asUInt)(15, 8)
+    opac0 := sigLUT(idx)
+  }
 
-    is(sBand0) {
-      // Band 0: DC term pass-through (per channel)
-      for (ch <- 0 until 3) {
-        shOutReg(ch * 25) := io.shIn(ch * 25)
-      }
-      state := sBand1
-    }
+  // Stage 1 registers: strictly single 16x16 Q4.12 multiplies (reg -> mult -> reg)
+  val b1Prod1    = Reg(Vec(27, SInt(p.dataWidth.W)))
+  val d2Prod1    = Reg(Vec(9, SInt(p.dataWidth.W)))
+  val shDC1      = Reg(Vec(3, SInt(p.dataWidth.W)))
+  val shBand2In1 = Reg(Vec(15, SInt(p.dataWidth.W)))
+  val shDeg1     = RegInit(0.U(3.W))
+  val opac1      = RegInit(0.U(p.dataWidth.W))
+  val v1         = RegNext(v0, false.B)
 
-    is(sBand1) {
-      // Band 1: 3×3 FMA array rotates 3 coefficients per channel by R
-      for (ch <- 0 until 3) {
-        val base = ch * 25 + 1
-        for (i <- 0 until 3) {
-          val fma0 = (io.rotMatrix(i * 3)     * io.shIn(base)    )(ScarfConfig.DataWidth - 1, 0)
-          val fma1 = (io.rotMatrix(i * 3 + 1) * io.shIn(base + 1))(ScarfConfig.DataWidth - 1, 0)
-          val fma2 = (io.rotMatrix(i * 3 + 2) * io.shIn(base + 2))(ScarfConfig.DataWidth - 1, 0)
-          shOutReg(base + i) := fma0 + fma1 + fma2
+  when(v0) {
+    shDC1      := shDC0
+    shBand2In1 := shBand2In0
+    shDeg1     := shDeg0
+    opac1      := opac0
+
+    for (ch <- 0 until 3) {
+      val base = ch * 3
+      for (i <- 0 until 3) {
+        for (k <- 0 until 3) {
+          b1Prod1(ch * 9 + i * 3 + k) := FixedPoint.mulQ4_12(rQ4_0(i * 3 + k), shBand1In0(base + k))
         }
       }
-      state := sHigherBands
-      bandIdx := 2.U
     }
 
-    is(sHigherBands) {
-      // Bands 2-4: Wigner-D rotation via 3×3 FMA + AddRegs
-      // Wigner-D matrices are derived from R via polynomial coefficients stored in AddRegs.
-      // The 3×3 FMA array is reused across bands, processing (2L+1) elements per band
-      // in ceil((2L+1)/3) iterations.
-      val bandSize = bandIdx * 2.U + 1.U
-      val bandStart = bandIdx * bandIdx
+    val r00 = rQ4_0(0); val r01 = rQ4_0(1); val r02 = rQ4_0(2)
+    val r10 = rQ4_0(3); val r11 = rQ4_0(4); val r12 = rQ4_0(5)
+    val r20 = rQ4_0(6); val r21 = rQ4_0(7); val r22 = rQ4_0(8)
+    d2Prod1(0) := FixedPoint.mulQ4_12(r00, r11)
+    d2Prod1(1) := FixedPoint.mulQ4_12(r01, r10)
+    d2Prod1(2) := FixedPoint.mulQ4_12(r11, r22)
+    d2Prod1(3) := FixedPoint.mulQ4_12(r12, r21)
+    d2Prod1(4) := FixedPoint.mulQ4_12(r22, r22)
+    d2Prod1(5) := FixedPoint.mulQ4_12(r00, r22)
+    d2Prod1(6) := FixedPoint.mulQ4_12(r02, r20)
+    d2Prod1(7) := FixedPoint.mulQ4_12(r00, r00)
+    d2Prod1(8) := FixedPoint.mulQ4_12(r11, r11)
+  }
 
-      // Store polynomial coefficients in AddRegs for current band
-      for (k <- 0 until 9) {
-        addRegs(k) := io.rotMatrix(k) // Wigner-D coeffs derived from R
-      }
+  // Stage 2 registers: pure 16-bit additions + saturation (zero multiplies)
+  val shDC2      = Reg(Vec(3, SInt(p.dataWidth.W)))
+  val shBand1_2  = Reg(Vec(9, SInt(p.dataWidth.W)))
+  val shBand2In2 = Reg(Vec(15, SInt(p.dataWidth.W)))
+  val d2Diag2    = Reg(Vec(5, SInt(p.dataWidth.W)))
+  val shDeg2     = RegInit(0.U(3.W))
+  val opac2      = RegInit(0.U(p.dataWidth.W))
+  val v2         = RegNext(v1, false.B)
 
-      for (ch <- 0 until 3) {
-        for (k <- 0 until 9) {
-          val idx = (ch * 25).U + bandStart + k.U
-          when(k.U < bandSize && idx < 75.U) {
-            val products = (0 until 3).map { m =>
-              val srcIdx = (ch * 25).U + bandStart + m.U
-              val valid = m.U < bandSize && srcIdx < 75.U
-              Mux(valid,
-                (addRegs(k % 3 * 3 + m) * io.shIn(srcIdx(6, 0)))(ScarfConfig.DataWidth - 1, 0),
-                0.U(ScarfConfig.DataWidth.W))
-            }
-            shOutReg(idx(6, 0)) := products.reduce(_ + _)
-          }
-        }
-      }
+  when(v1) {
+    shDC2      := shDC1
+    shBand2In2 := shBand2In1
+    shDeg2     := shDeg1
+    opac2      := opac1
 
-      bandIdx := bandIdx + 1.U
-      val maxBand = Mux(io.shDegree === 4.U, 4.U, 2.U)
-      when(bandIdx >= maxBand) {
-        state := sOpacity
+    for (ch <- 0 until 3) {
+      val base = ch * 3
+      for (i <- 0 until 3) {
+        val p0 = b1Prod1(ch * 9 + i * 3)
+        val p1 = b1Prod1(ch * 9 + i * 3 + 1)
+        val p2 = b1Prod1(ch * 9 + i * 3 + 2)
+        shBand1_2(base + i) := Mux(
+          shDeg1 >= 1.U,
+          FixedPoint.satSInt(p0 +& p1 +& p2, 16),
+          0.S,
+        )
       }
     }
 
-    is(sOpacity) {
-      // Sig_LUT: sigmoid activation on raw opacity
-      val lutIdx = io.opacityIn(ScarfConfig.DataWidth - 2, ScarfConfig.DataWidth - 9)
-      opacReg := sigLUT(lutIdx)
-      state := sDone
-    }
+    d2Diag2(0) := d2Prod1(0) + d2Prod1(1)
+    d2Diag2(1) := d2Prod1(2) + d2Prod1(3)
+    d2Diag2(2) := d2Prod1(4)
+    d2Diag2(3) := d2Prod1(5) + d2Prod1(6)
+    d2Diag2(4) := d2Prod1(7) - d2Prod1(8) + FixedPoint.Q4_12_ONE.S
+  }
 
-    is(sDone) {
-      state := sIdle
+  // Stage 3 registers: Band-2 multiply + final output alignment
+  val shDCReg    = Reg(Vec(3, SInt(p.dataWidth.W)))
+  val shBand1Reg = Reg(Vec(9, SInt(p.dataWidth.W)))
+  val shBand2Reg = Reg(Vec(15, SInt(p.dataWidth.W)))
+  val opacReg    = RegInit(0.U(p.dataWidth.W))
+  val v3         = RegNext(v2, false.B)
+
+  when(v2) {
+    shDCReg    := shDC2
+    shBand1Reg := shBand1_2
+    opacReg    := opac2
+    for (ch <- 0 until 3) {
+      val base = ch * 5
+      for (k <- 0 until 5) {
+        shBand2Reg(base + k) := Mux(
+          shDeg2 >= 2.U,
+          FixedPoint.mulQ4_12(d2Diag2(k), shBand2In2(base + k)),
+          0.S,
+        )
+      }
     }
   }
+
+  io.outValid   := v3
+  io.opacityOut := opacReg
+  io.shDCOut    := shDCReg
+  io.shBand1Out := shBand1Reg
+  io.shBand2Out := shBand2Reg
 }

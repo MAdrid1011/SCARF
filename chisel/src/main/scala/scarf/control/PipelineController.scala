@@ -2,375 +2,368 @@ package scarf.control
 
 import chisel3._
 import chisel3.util._
-import scarf.{ScarfConfig, ModelConfig, PipeState, SAESLevel}
+import scarf._
+import scarf.memory.{DRAMReadCmd, DRAMReadData, DRAMWriteCmd, DRAMWriteBeat}
 
 /**
- * PipelineController — Top-level FSM for SCARF pipeline.
- *
- * Manages: IDLE → LOAD_CONFIG → S1_CNN → S1_TRANSFORMER [→ S1_DINOV2]
- *          → S2S3_TILE_LOOP (per tile: SAES decision → S2/S3)
- *          → GGU → DONE
- *
- * MMCU is the single compute unit for Conv/GEMM/Attention (replaces
- * separate ConvEngine + GEMMUnit).
- */
-class PipelineController extends Module {
+  * PipelineController — Programmable 128-bit ISA Fetch / Decode / Dispatch FSM.
+  *
+  * Executes compiled model instruction streams (TranSplat, MVSplat, DepthSplat)
+  * sequentially from DRAM (2 instructions per 256-bit AXI beat):
+  *   - DMA_LOAD / DMA_STORE : burst transfers between DRAM & on-chip SPMs
+  *   - CONV / GEMM          : dispatches tiled matrix ops to shared 48x48 MMCU
+  *   - VEC_OP               : dispatches SIMD / Norm / Softmax ops to VectorALU
+  *   - BILINEAR             : dispatches standalone upsampling (e.g., DepthSplat DPT)
+  *   - TILE_FUSED           : dispatches Fused S2-S3-S4 probe-first TileEngine
+  *   - FENCE                : waits for GGUArray queue & AXI writes to drain
+  *   - HALT                 : completes execution and asserts done
+  */
+class PipelineController(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
-    val start     = Input(Bool())
-    val done      = Output(Bool())
-    val busy      = Output(Bool())
-    val config    = Input(new ModelConfig)
-    val configValid = Input(Bool())
+    val start       = Input(Bool())
+    val config      = Input(new RuntimeConfig(p))
 
-    // MMCU control (unified)
-    val mmcuStart       = Output(Bool())
-    val mmcuDone        = Input(Bool())
-    val bilinearStart   = Output(Bool())
-    val bilinearDone    = Input(Bool())
-    val gguStart        = Output(Bool())
-    val gguDone         = Input(Bool())
+    val busy        = Output(Bool())
+    val done        = Output(Bool())
+    val activeStage = Output(UInt(2.W))
+    val pcOut       = Output(UInt(16.W))
 
-    // Payload binding. A TileLoad does not issue a mechanism decision until
-    // the source-bound vector and depth probe for this work group are present.
-    val tilePayloadStart = Output(Bool())
-    val tilePayloadReady = Input(Bool())
-    val workGroupIndex = Output(UInt(32.W))
+    // DRAM Read & Write channels (for instruction fetch + explicit DMA ops)
+    val rdCmd       = Decoupled(new DRAMReadCmd(p))
+    val rdData      = Flipped(Decoupled(new DRAMReadData(p)))
+    val wrCmd       = Decoupled(new DRAMWriteCmd(p))
+    val wrBeat      = Decoupled(new DRAMWriteBeat(p))
+    val dramWrBusy  = Input(Bool())
 
-    // SAES
-    val saesLevel         = Input(SAESLevel())
-    val saesClassifyDone  = Input(Bool())
-    val saesClassifyStart = Output(Bool())
+    // On-chip SPM write/read strobes during DMA_LOAD / DMA_STORE
+    val spmBufSel   = Output(UInt(2.W)) // 0=Weight, 1=Feature, 2=Tile
+    val spmWrEn     = Output(Bool())
+    val spmAddr     = Output(UInt(16.W))
+    val spmWrData   = Output(UInt(p.axiDataWidth.W))
+    val spmRdData   = Input(UInt(p.axiDataWidth.W))
+    val featSwap    = Output(Bool())
 
-    // FSDR
-    val fsdrStart         = Output(Bool())
-    val fsdrDone          = Input(Bool())
-    val fsdrUseNarrow     = Input(Bool())
-    val fsdrNarrowCands   = Input(UInt(8.W))
+    // MMCU dispatch
+    val mmcuStart   = Output(Bool())
+    val mmcuMode    = Output(MMCUMode())
+    val mmcuAct     = Output(ActType())
+    val mmcuUseBias = Output(Bool())
+    val mmcuM       = Output(UInt(16.W))
+    val mmcuK       = Output(UInt(16.W))
+    val mmcuN       = Output(UInt(16.W))
+    val mmcuDone    = Input(Bool())
 
-    val costVolCandidates = Output(UInt(8.W))
-    // Number of native T=4 outputs retained by the accepted SAES route.  The
-    // S3 Gaussian head uses this count to issue representative sparse work.
-    val saesRetainedDescriptors = Output(UInt(5.W))
+    // Standalone BilinearUnit / VectorALU execution
+    val vecActive   = Output(Bool())
+    val vecOp       = Output(UInt(4.W))
+    val bilActive   = Output(Bool())
 
-    val currentTileRow  = Output(UInt(8.W))
-    val currentTileCol  = Output(UInt(8.W))
-    val totalTileRows   = Output(UInt(8.W))
-    val totalTileCols   = Output(UInt(8.W))
+    // TileEngine dispatch
+    val tileStart         = Output(Bool())
+    val tileNumTiles      = Output(UInt(16.W))
+    val tileFeatDim       = Output(UInt(10.W))
+    val tileNumDepthCands = Output(UInt(8.W))
+    val tileFeatGridW     = Output(UInt(10.W))
+    val tileTgtGridW      = Output(UInt(10.W))
+    val tileDone          = Input(Bool())
+    val tileStage         = Input(UInt(2.W))
 
-    val state = Output(PipeState())
+    // GGU status for FENCE
+    val gguBusy     = Input(Bool())
   })
 
-  val state = RegInit(PipeState.sIdle)
+  val sIdle :: sFetchPrep :: sFetchCmd :: sFetchData :: sDecode :: sExecDMA_RdCmd :: sExecDMA_RdData :: sExecDMA_WrCmd :: sExecDMA_WrData :: sExecMMCU :: sExecVec :: sExecBil :: sExecTile :: sFence :: sDone :: Nil = Enum(15)
+  val state = RegInit(sIdle)
 
-  // S2 CostVol launches two independent units once per physical candidate
-  // group. Their completion signals are pulses and need not occur in the same
-  // cycle, so retain each handshake until both units have completed.
-  val costVolMmcuDoneSeen = RegInit(false.B)
-  val costVolBilinearDoneSeen = RegInit(false.B)
-  val costVolBilinearLaunchPending = RegInit(false.B)
-  val costVolPass = RegInit(0.U(8.W))
+  val pc            = RegInit(0.U(16.W))
+  val instCountReg  = RegInit(0.U(16.W))
+  val curInst       = Reg(new ScarfInst)
+  val fetchAddrReg  = RegInit(0.U(32.W))
 
-  val tileRow = RegInit(0.U(8.W))
-  val tileCol = RegInit(0.U(8.W))
-  val gaussianBatch = RegInit(0.U(32.W))
-  val numTileRows = Wire(UInt(8.W))
-  val numTileCols = Wire(UInt(8.W))
-  // Preserve the complete image domain for ordinary runs, while claim
-  // payloads use a bounded work-group model that still depends on every
-  // registered workload dimension.  This keeps large real payloads
-  // simulatable without reverting to fixed 1/4/4/4 literals.
-  numTileRows := (io.config.imageH + io.config.tileSize - 1.U) / io.config.tileSize
-  numTileCols := (io.config.imageW + io.config.tileSize - 1.U) / io.config.tileSize
-  val imageTileCount = (numTileRows * numTileCols).pad(32)
-  val payloadGaussianBatches =
-    ((io.config.numGaussians + (ScarfConfig.GGUPECount - 1).U) >> 5).pad(32)
-  val payloadTileGroups = ((imageTileCount + 15.U) >> 4).pad(32)
-  val payloadDepthGroups = ((io.config.numDepthCandidates + 3.U) >> 2).pad(32)
-  val payloadFeatureGroups = ((io.config.featureDim + 3.U) >> 2).pad(32)
-  val payloadDepthWork =
-    (((payloadTileGroups * payloadDepthGroups * 3.U) + 7.U) >> 3).pad(32) +
-      payloadDepthGroups + payloadTileGroups
-  val payloadGaussianWork =
-    (((payloadGaussianBatches * 3.U) + 7.U) >> 3).pad(32) +
-      Mux(payloadGaussianBatches < 8.U, payloadGaussianBatches, 8.U)
-  val payloadFeatureWork = (payloadFeatureGroups * 22.U).pad(32)
-  val payloadBaseWork = (payloadDepthWork + payloadGaussianWork + payloadFeatureWork).pad(32)
-  val totalWorkItems = Mux(
-    io.config.payloadValid && io.config.numGaussians =/= 0.U,
-    Mux(payloadBaseWork === 0.U, 1.U, payloadBaseWork),
-    imageTileCount,
+  // 2-instruction fetch cache (1 x 256-bit AXI beat holds 2 x 128-bit instructions)
+  val fetchedBeat   = Reg(UInt(256.W))
+  val beatValid     = RegInit(false.B)
+  val beatBasePC    = RegInit(0.U(16.W))
+
+  // DMA / Vec / Bil counters
+  val dmaRemBeats   = RegInit(0.U(16.W))
+  val dmaDramAddr   = RegInit(0.U(32.W))
+  val dmaSpmAddr    = RegInit(0.U(16.W))
+  val dmaBurstRem   = RegInit(0.U(8.W))
+  val vecRemCycles  = RegInit(0.U(24.W))
+
+  io.busy := state =/= sIdle && state =/= sDone
+  io.done := state === sDone
+  io.pcOut := pc
+  io.activeStage := Mux(
+    state === sExecTile,
+    io.tileStage,
+    Mux(state === sFence, StageTag.S4, curInst.stageTag),
   )
 
-  val cnnLayer = RegInit(0.U(8.W))
-  val txLayer  = RegInit(0.U(4.W))
-  val dinov2Layer = RegInit(0.U(6.W))
-  val saesResult = RegInit(SAESLevel.sFull)
-  // The FSDR result is valid only in the completion cycle. Latch the selected
-  // candidate count so every following S2 cost-volume pass sees the decision
-  // that was actually accepted for this tile.
-  val fsdrTileCandidates = RegInit(0.U(8.W))
-  // TileLoad ignores the previous group's completion level on its entry
-  // cycle. This register owns the request/response lifetime for exactly one
-  // bound feature-vector transfer.
-  val tilePayloadAwaiting = RegInit(false.B)
-  // MMCU keeps `done` asserted until its next launch. A state-entry pulse
-  // alone is therefore insufficient: the next pipeline state could consume
-  // that stale completion before its own command reaches the idle MMCU.
-  val mmcuLaunchPending = RegInit(false.B)
-  val mmcuAwaitingDone = RegInit(false.B)
+  // Defaults
+  io.rdCmd.valid         := false.B
+  io.rdCmd.bits.addr     := 0.U
+  io.rdCmd.bits.burstLen := 0.U
+  io.rdData.ready        := false.B
 
-  io.done := state === PipeState.sDone
-  io.busy := state =/= PipeState.sIdle
-  io.state := state
-  io.currentTileRow := tileRow
-  io.currentTileCol := tileCol
-  io.totalTileRows  := numTileRows
-  io.totalTileCols  := numTileCols
-  io.workGroupIndex := gaussianBatch
+  io.wrCmd.valid         := false.B
+  io.wrCmd.bits.addr     := 0.U
+  io.wrCmd.bits.burstLen := 0.U
+  io.wrBeat.valid        := false.B
+  io.wrBeat.bits.data    := io.spmRdData
+  io.wrBeat.bits.last    := false.B
 
-  val prevState = RegNext(state, PipeState.sIdle)
-  val stateEntry = state =/= prevState
-  val mmcuTaskState = state === PipeState.sS1_CNN ||
-    state === PipeState.sS1_Transformer ||
-    state === PipeState.sS1_DINOv2 ||
-    state === PipeState.sS2_CostVol ||
-    state === PipeState.sS2_UNet ||
-    state === PipeState.sS2_DepthHead ||
-    state === PipeState.sS2_Regression ||
-    state === PipeState.sS3_Refine ||
-    state === PipeState.sS3_GaussHead
-  val mmcuCompletion = !stateEntry && mmcuAwaitingDone && io.mmcuDone
-  val costVolCandidatesPerPass = 32.U(8.W)
-  val costVolPassCount = Mux(
-    fsdrTileCandidates === 0.U,
-    1.U(8.W),
-    (fsdrTileCandidates + (costVolCandidatesPerPass - 1.U)) >> 5,
-  )
+  io.spmBufSel := curInst.normType(1, 0)
+  io.spmWrEn   := false.B
+  io.spmAddr   := dmaSpmAddr
+  io.spmWrData := io.rdData.bits.data
+  io.featSwap  := false.B
 
-  io.mmcuStart         := mmcuTaskState && mmcuLaunchPending
-  io.bilinearStart     := state === PipeState.sS2_CostVol && costVolBilinearLaunchPending
-  io.gguStart          := false.B
-  io.tilePayloadStart  := false.B
-  io.saesClassifyStart := false.B
-  io.fsdrStart         := false.B
-  io.costVolCandidates := fsdrTileCandidates
-  io.saesRetainedDescriptors := MuxLookup(saesResult.asUInt, 16.U(5.W))(Seq(
-    SAESLevel.sL0.asUInt -> 4.U(5.W),
-    SAESLevel.sL1.asUInt -> 12.U(5.W),
-    SAESLevel.sFull.asUInt -> 16.U(5.W),
+  io.mmcuStart   := false.B
+  io.mmcuMode    := Mux(curInst.opcode === ScarfOpcode.CONV, MMCUMode.mConv,
+                        Mux(curInst.flags(1), MMCUMode.mAttn, MMCUMode.mGEMM))
+  io.mmcuAct     := MuxLookup(curInst.actType, ActType.aNone)(Seq(
+    1.U -> ActType.aReLU,
+    2.U -> ActType.aGELU,
+    3.U -> ActType.aSiLU,
+    4.U -> ActType.aSigmoid,
   ))
+  io.mmcuUseBias := curInst.flags(0)
+  io.mmcuM       := curInst.dimM
+  io.mmcuK       := curInst.dimK
+  io.mmcuN       := curInst.dimN
 
-  when(!mmcuTaskState) {
-    mmcuLaunchPending := false.B
-    mmcuAwaitingDone := false.B
-  }.elsewhen(stateEntry) {
-    mmcuLaunchPending := true.B
-    mmcuAwaitingDone := false.B
-  }.elsewhen(mmcuLaunchPending) {
-    mmcuLaunchPending := false.B
-    mmcuAwaitingDone := true.B
-  }
+  io.vecActive := state === sExecVec
+  io.vecOp     := curInst.flags
+  io.bilActive := state === sExecBil
 
-  when(state =/= PipeState.sS2_CostVol) {
-    costVolMmcuDoneSeen := false.B
-    costVolBilinearDoneSeen := false.B
-    costVolBilinearLaunchPending := false.B
-    costVolPass := 0.U
-  }.elsewhen(stateEntry) {
-    costVolMmcuDoneSeen := false.B
-    costVolBilinearDoneSeen := false.B
-    costVolBilinearLaunchPending := true.B
-    costVolPass := 0.U
-  }.otherwise {
-    when(costVolBilinearLaunchPending) {
-      costVolBilinearLaunchPending := false.B
-    }
-    when(mmcuCompletion) { costVolMmcuDoneSeen := true.B }
-    when(io.bilinearDone) { costVolBilinearDoneSeen := true.B }
-  }
-
-  when(state =/= PipeState.sS2S3_TileLoad) {
-    tilePayloadAwaiting := false.B
-  }.elsewhen(stateEntry) {
-    tilePayloadAwaiting := true.B
-  }.elsewhen(tilePayloadAwaiting && io.tilePayloadReady) {
-    tilePayloadAwaiting := false.B
-  }
+  io.tileStart         := false.B
+  io.tileNumTiles      := curInst.dimM
+  io.tileFeatDim       := curInst.dimK(9, 0)
+  io.tileNumDepthCands := curInst.dimN(7, 0)
+  io.tileFeatGridW     := curInst.srcAddr(9, 0)
+  io.tileTgtGridW      := curInst.dstAddr(9, 0)
 
   switch(state) {
-    is(PipeState.sIdle) {
-      when(io.start && io.configValid) {
-        state := PipeState.sLoadConfig
-      }
-    }
-    is(PipeState.sLoadConfig) {
-      cnnLayer := 0.U
-      txLayer  := 0.U
-      dinov2Layer := 0.U
-      tileRow  := 0.U
-      tileCol  := 0.U
-      gaussianBatch := 0.U
-      fsdrTileCandidates := io.config.numDepthCandidates
-      state    := PipeState.sS1_CNN
-    }
-
-    // S1: CNN backbone (MMCU Conv mode)
-    is(PipeState.sS1_CNN) {
-      when(mmcuCompletion) {
-        cnnLayer := cnnLayer + 1.U
-        when(cnnLayer >= io.config.cnnLayers - 1.U) {
-          state   := PipeState.sS1_Transformer
-          txLayer := 0.U
-        }.otherwise {
-          mmcuLaunchPending := true.B
-          mmcuAwaitingDone := false.B
-        }
+    is(sIdle) {
+      when(io.start) {
+        pc           := 0.U
+        instCountReg := io.config.instCount
+        beatValid    := false.B
+        state        := Mux(io.config.instCount === 0.U, sDone, sFetchPrep)
       }
     }
 
-    // S1: Transformer encoder (MMCU GEMM/Attention mode)
-    is(PipeState.sS1_Transformer) {
-      when(mmcuCompletion) {
-        txLayer := txLayer + 1.U
-        when(txLayer >= io.config.transformerLayers - 1.U) {
-          state := Mux(
-            io.config.hasDINOv2 && io.config.dinov2Layers =/= 0.U,
-            PipeState.sS1_DINOv2,
-            PipeState.sS2S3_TileLoad,
-          )
-        }.otherwise {
-          mmcuLaunchPending := true.B
-          mmcuAwaitingDone := false.B
-        }
-      }
-    }
-
-    // S1: DINOv2 ViT (DepthSplat only, MMCU Attention mode)
-    is(PipeState.sS1_DINOv2) {
-      when(mmcuCompletion) {
-        dinov2Layer := dinov2Layer + 1.U
-        when(dinov2Layer >= io.config.dinov2Layers - 1.U) {
-          state := PipeState.sS2S3_TileLoad
-        }.otherwise {
-          mmcuLaunchPending := true.B
-          mmcuAwaitingDone := false.B
-        }
-      }
-    }
-
-    // S2+S3 Tile Loop
-    is(PipeState.sS2S3_TileLoad) {
-      fsdrTileCandidates := io.config.numDepthCandidates
-      io.tilePayloadStart := stateEntry
-      when(!stateEntry && tilePayloadAwaiting && io.tilePayloadReady) {
-        state := Mux(
-          io.config.saesEnabled,
-          PipeState.sS2S3_SAESClassify,
-          Mux(io.config.fsdrEnabled, PipeState.sS2_FSDRLookup, PipeState.sS2_CostVol),
-        )
-      }
-    }
-    is(PipeState.sS2S3_SAESClassify) {
-      io.saesClassifyStart := stateEntry
-      when(io.saesClassifyDone) {
-        saesResult := io.saesLevel
-        // Without FSDR, each regular L0/L1 route skips one terminal candidate
-        // group. Full remains dense.
-        when(!io.config.fsdrEnabled && io.saesLevel =/= SAESLevel.sFull &&
-          io.config.numDepthCandidates > 32.U) {
-          fsdrTileCandidates := io.config.numDepthCandidates - 32.U
-        }
-        state := Mux(
-          io.config.fsdrEnabled,
-          PipeState.sS2_FSDRLookup,
-          PipeState.sS2_CostVol,
-        )
-      }
-    }
-    is(PipeState.sS2_FSDRLookup) {
-      io.fsdrStart := stateEntry
-      when(io.fsdrDone) {
-        val fsdrCandidates = Mux(
-          io.fsdrUseNarrow,
-          io.fsdrNarrowCands,
-          io.config.numDepthCandidates,
-        )
-        // FSDR owns the depth-search choice in the combined route. Only the
-        // representative L0 path can reduce a Full FSDR miss; L1 keeps its
-        // S3 retained-output work without applying a second S2 reduction.
-        fsdrTileCandidates := Mux(
-          saesResult === SAESLevel.sL0 && fsdrCandidates > 32.U,
-          fsdrCandidates - 32.U,
-          fsdrCandidates,
-        )
-        state := PipeState.sS2_CostVol
-      }
-    }
-
-    // S2: Cost Volume (BilinearUnit + MMCU)
-    is(PipeState.sS2_CostVol) {
-      when((costVolBilinearDoneSeen || io.bilinearDone) &&
-           (costVolMmcuDoneSeen || mmcuCompletion)) {
-        when(costVolPass + 1.U >= costVolPassCount) {
-          state := PipeState.sS2_UNet
-        }.otherwise {
-          costVolPass := costVolPass + 1.U
-          costVolMmcuDoneSeen := false.B
-          costVolBilinearDoneSeen := false.B
-          costVolBilinearLaunchPending := true.B
-          mmcuLaunchPending := true.B
-          mmcuAwaitingDone := false.B
-        }
-      }
-    }
-    is(PipeState.sS2_UNet) {
-      when(mmcuCompletion) { state := PipeState.sS2_DepthHead }
-    }
-    is(PipeState.sS2_DepthHead) {
-      when(mmcuCompletion) { state := PipeState.sS2_Regression }
-    }
-    is(PipeState.sS2_Regression) {
-      when(mmcuCompletion) { state := PipeState.sS3_Refine }
-    }
-
-    // S3
-    is(PipeState.sS3_Refine) {
-      when(mmcuCompletion) { state := PipeState.sS3_GaussHead }
-    }
-    is(PipeState.sS3_GaussHead) {
-      when(mmcuCompletion) { state := PipeState.sGGU }
-    }
-
-    // GGU
-    is(PipeState.sGGU) {
-      io.gguStart := stateEntry
-      when(io.gguDone) { state := PipeState.sS2S3_NextTile }
-    }
-
-    // Next tile
-    is(PipeState.sS2S3_NextTile) {
-      // Candidate reduction is charged in sS2_CostVol. SAES cannot change
-      // completed work until retained-descriptor materialization is wired.
-      gaussianBatch := gaussianBatch + 1.U
-      when(tileCol >= numTileCols - 1.U) {
-        tileCol := 0.U
-        when(tileRow >= numTileRows - 1.U) {
-          tileRow := 0.U
-        }.otherwise {
-          tileRow := tileRow + 1.U
-        }
+    // Precompute fetch check & byte address into FFs so sFetchCmd drives DRAMInterface
+    // rdCmd directly from pure registers (ZERO pc -> dramIF/rdAddr combinational path!)
+    is(sFetchPrep) {
+      when(pc >= instCountReg) {
+        state := sFence
+      }.elsewhen(beatValid && (pc === beatBasePC + 1.U)) {
+        // Second 128-bit instruction already resident in the fetched 256-bit beat!
+        curInst := ScarfInst.decode(fetchedBeat(255, 128))
+        state   := sDecode
       }.otherwise {
-        tileCol := tileCol + 1.U
-      }
-      when(gaussianBatch + 1.U >= totalWorkItems) {
-        state := PipeState.sDone
-      }.otherwise {
-        state := PipeState.sS2S3_TileLoad
+        fetchAddrReg := io.config.instBaseAddr + ((pc >> 1).pad(32) << 5)
+        state        := sFetchCmd
       }
     }
 
-    is(PipeState.sDone) {
-      when(!io.start) { state := PipeState.sIdle }
+    is(sFetchCmd) {
+      io.rdCmd.valid         := true.B
+      io.rdCmd.bits.addr     := fetchAddrReg
+      io.rdCmd.bits.burstLen := 0.U // 1 beat = 2 instructions
+      when(io.rdCmd.fire) {
+        state := sFetchData
+      }
+    }
+
+    is(sFetchData) {
+      io.rdData.ready := true.B
+      when(io.rdData.fire) {
+        fetchedBeat := io.rdData.bits.data
+        beatBasePC  := Cat(pc(15, 1), 0.U(1.W))
+        beatValid   := true.B
+        curInst     := ScarfInst.decode(
+          Mux(pc(0), io.rdData.bits.data(255, 128), io.rdData.bits.data(127, 0)),
+        )
+        state       := sDecode
+      }
+    }
+
+    is(sDecode) {
+      switch(curInst.opcode) {
+        is(ScarfOpcode.NOP) {
+          pc    := pc + 1.U
+          state := sFetchPrep
+        }
+
+        is(ScarfOpcode.DMA_LOAD) {
+          dmaRemBeats := Mux(curInst.dimM === 0.U, 1.U, curInst.dimM)
+          dmaDramAddr := curInst.srcAddr
+          dmaSpmAddr  := curInst.dstAddr(15, 0)
+          state       := sExecDMA_RdCmd
+        }
+
+        is(ScarfOpcode.DMA_STORE) {
+          dmaRemBeats := Mux(curInst.dimM === 0.U, 1.U, curInst.dimM)
+          dmaDramAddr := curInst.dstAddr
+          dmaSpmAddr  := curInst.srcAddr(15, 0)
+          state       := sExecDMA_WrCmd
+        }
+
+        is(ScarfOpcode.CONV, ScarfOpcode.GEMM) {
+          io.mmcuStart := true.B
+          state        := sExecMMCU
+        }
+
+        is(ScarfOpcode.VEC_OP) {
+          // dimM * dimN elements processed at vectorWidth (power of 2) elems/cycle — ZERO comb `/`!
+          val totalElems = curInst.dimM.pad(24) * Mux(curInst.dimN === 0.U, 1.U, curInst.dimN)
+          val vecShift   = log2Ceil(p.vectorWidth)
+          val cyc        = (totalElems +& (p.vectorWidth - 1).U) >> vecShift
+          vecRemCycles  := Mux(cyc === 0.U, 1.U, cyc)
+          state         := sExecVec
+        }
+
+        is(ScarfOpcode.BILINEAR) {
+          // dimK pixels * ceil(dimN channels / 32) cycles (power of 2) — ZERO comb `/`!
+          val bilShift  = log2Ceil(p.bilinearChannels)
+          val chStripes = (Mux(curInst.dimN === 0.U, p.bilinearChannels.U, curInst.dimN) +& (p.bilinearChannels - 1).U) >> bilShift
+          val cyc       = Mux(curInst.dimK === 0.U, 1.U, curInst.dimK).pad(24) * chStripes
+          vecRemCycles := Mux(cyc === 0.U, 1.U, cyc)
+          state        := sExecBil
+        }
+
+        is(ScarfOpcode.TILE_FUSED) {
+          io.tileStart := true.B
+          state        := sExecTile
+        }
+
+        is(ScarfOpcode.FENCE) {
+          state := sFence
+        }
+
+        is(ScarfOpcode.HALT) {
+          state := sFence
+        }
+      }
+    }
+
+    // ── DMA_LOAD (64-beat AXI4 bursts) ──
+    is(sExecDMA_RdCmd) {
+      val burst = Mux(dmaRemBeats > 64.U, 64.U, dmaRemBeats)
+      io.rdCmd.valid         := true.B
+      io.rdCmd.bits.addr     := dmaDramAddr
+      io.rdCmd.bits.burstLen := (burst - 1.U)(7, 0)
+      when(io.rdCmd.fire) {
+        dmaBurstRem := burst(7, 0)
+        state       := sExecDMA_RdData
+      }
+    }
+
+    is(sExecDMA_RdData) {
+      io.rdData.ready := true.B
+      when(io.rdData.fire) {
+        io.spmWrEn  := true.B
+        dmaSpmAddr  := dmaSpmAddr + 1.U
+        dmaDramAddr := dmaDramAddr + p.axiBeatBytes.U
+        dmaRemBeats := dmaRemBeats - 1.U
+        when(io.rdData.bits.last) {
+          when(dmaRemBeats <= 1.U) {
+            io.featSwap := curInst.flags(2)
+            pc          := pc + 1.U
+            state       := sFetchPrep
+          }.otherwise {
+            state := sExecDMA_RdCmd
+          }
+        }
+      }
+    }
+
+    // ── DMA_STORE (64-beat AXI4 bursts) ──
+    is(sExecDMA_WrCmd) {
+      val burst = Mux(dmaRemBeats > 64.U, 64.U, dmaRemBeats)
+      io.wrCmd.valid         := true.B
+      io.wrCmd.bits.addr     := dmaDramAddr
+      io.wrCmd.bits.burstLen := (burst - 1.U)(7, 0)
+      when(io.wrCmd.fire) {
+        dmaBurstRem := burst(7, 0)
+        state       := sExecDMA_WrData
+      }
+    }
+
+    is(sExecDMA_WrData) {
+      io.wrBeat.valid     := true.B
+      io.wrBeat.bits.data := io.spmRdData
+      io.wrBeat.bits.last := dmaBurstRem === 1.U
+      when(io.wrBeat.fire) {
+        dmaSpmAddr  := dmaSpmAddr + 1.U
+        dmaDramAddr := dmaDramAddr + p.axiBeatBytes.U
+        dmaRemBeats := dmaRemBeats - 1.U
+        dmaBurstRem := dmaBurstRem - 1.U
+        when(dmaBurstRem === 1.U) {
+          when(dmaRemBeats <= 1.U) {
+            pc    := pc + 1.U
+            state := sFetchPrep
+          }.otherwise {
+            state := sExecDMA_WrCmd
+          }
+        }
+      }
+    }
+
+    is(sExecMMCU) {
+      when(io.mmcuDone) {
+        pc    := pc + 1.U
+        state := sFetchPrep
+      }
+    }
+
+    is(sExecVec) {
+      when(vecRemCycles <= 1.U) {
+        pc    := pc + 1.U
+        state := sFetchPrep
+      }.otherwise {
+        vecRemCycles := vecRemCycles - 1.U
+      }
+    }
+
+    is(sExecBil) {
+      when(vecRemCycles <= 1.U) {
+        pc    := pc + 1.U
+        state := sFetchPrep
+      }.otherwise {
+        vecRemCycles := vecRemCycles - 1.U
+      }
+    }
+
+    is(sExecTile) {
+      when(io.tileDone) {
+        pc    := pc + 1.U
+        state := sFetchPrep
+      }
+    }
+
+    is(sFence) {
+      when(!io.gguBusy && !io.dramWrBusy) {
+        when(curInst.opcode === ScarfOpcode.HALT || pc >= instCountReg) {
+          state := sDone
+        }.otherwise {
+          pc    := pc + 1.U
+          state := sFetchPrep
+        }
+      }
+    }
+
+    is(sDone) {
+      when(io.start) {
+        pc           := 0.U
+        instCountReg := io.config.instCount
+        beatValid    := false.B
+        state        := Mux(io.config.instCount === 0.U, sDone, sFetchPrep)
+      }
     }
   }
 }

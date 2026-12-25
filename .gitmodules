@@ -1,12 +1,3 @@
-[submodule "depthsplat"]
-	path = depthsplat
-	url = https://github.com/MAdrid1011/depthsplat.git
-	branch = main
-[submodule "mvsplat"]
-	path = mvsplat
-	url = https://github.com/MAdrid1011/mvsplat.git
-	branch = main
-[submodule "transplat"]
-	path = transplat
-	url = https://github.com/MAdrid1011/transplat.git
-	branch = scarf-ae-v1.0.4
+[submodule "tools/golden-ratio"]
+	path = tools/golden-ratio
+	url = https://github.com/MAdrid1011/Golden-Ratio.git

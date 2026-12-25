@@ -2,137 +2,215 @@ package scarf.memory
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.ScarfParams
+
+class DRAMReadCmd(p: ScarfParams) extends Bundle {
+  val addr     = UInt(p.addrWidth.W)
+  val burstLen = UInt(8.W) // AXI4 ARLEN: actual beats = burstLen + 1 (1..256)
+}
+
+class DRAMReadData(p: ScarfParams) extends Bundle {
+  val data = UInt(p.axiDataWidth.W)
+  val last = Bool()
+}
+
+class DRAMWriteCmd(p: ScarfParams) extends Bundle {
+  val addr     = UInt(p.addrWidth.W)
+  val burstLen = UInt(8.W) // AXI4 AWLEN: actual beats = burstLen + 1
+}
+
+class DRAMWriteBeat(p: ScarfParams) extends Bundle {
+  val data = UInt(p.axiDataWidth.W)
+  val last = Bool()
+}
 
 /**
- * DRAMInterface — Simplified AXI4 DRAM controller interface.
- *
- * Provides burst read/write access to external DRAM for:
- * - Loading input images and model weights
- * - Writing final Gaussian outputs
- * - Weight prefetch into WeightBuffer
- *
- * Simplified model: Decoupled read/write channels with burst support.
- * Real implementation would use full AXI4 protocol with outstanding transactions.
- */
-class DRAMInterface extends Module {
+  * AXI4MasterPorts — Standard AXI4 read + write channel bundle (256-bit data).
+  */
+class AXI4MasterPorts(p: ScarfParams) extends Bundle {
+  // Read Address Channel
+  val arAddr  = Output(UInt(p.addrWidth.W))
+  val arLen   = Output(UInt(8.W))
+  val arValid = Output(Bool())
+  val arReady = Input(Bool())
+
+  // Read Data Channel
+  val rData   = Input(UInt(p.axiDataWidth.W))
+  val rValid  = Input(Bool())
+  val rReady  = Output(Bool())
+  val rLast   = Input(Bool())
+
+  // Write Address Channel
+  val awAddr  = Output(UInt(p.addrWidth.W))
+  val awLen   = Output(UInt(8.W))
+  val awValid = Output(Bool())
+  val awReady = Input(Bool())
+
+  // Write Data Channel
+  val wData   = Output(UInt(p.axiDataWidth.W))
+  val wValid  = Output(Bool())
+  val wReady  = Input(Bool())
+  val wLast   = Output(Bool())
+
+  // Write Response Channel
+  val bValid  = Input(Bool())
+  val bReady  = Output(Bool())
+}
+
+/**
+  * DRAMInterface — Full-Duplex AXI4 Burst Master with Independent Read & Write
+  * Channels (supports concurrent S2 reads and S4 GGU writebacks!).
+  */
+class DRAMInterface(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
-    // Internal interface (to pipeline controller)
-    val readReq   = Flipped(Decoupled(new DRAMReadReq))
-    val readResp  = Decoupled(new DRAMReadResp)
-    val writeReq  = Flipped(Decoupled(new DRAMWriteReq))
-    val writeDone = Output(Bool())
+    val rdCmd   = Flipped(Decoupled(new DRAMReadCmd(p)))
+    val rdData  = Decoupled(new DRAMReadData(p))
 
-    // External AXI4 interface (to DRAM PHY)
-    val axiArAddr = Output(UInt(ScarfConfig.AddrWidth.W))
-    val axiArLen  = Output(UInt(8.W))
-    val axiArValid = Output(Bool())
-    val axiArReady = Input(Bool())
-    val axiRData  = Input(UInt(ScarfConfig.AXIDataWidth.W))
-    val axiRValid = Input(Bool())
-    val axiRReady = Output(Bool())
-    val axiRLast  = Input(Bool())
+    val wrCmd   = Flipped(Decoupled(new DRAMWriteCmd(p)))
+    val wrBeat  = Flipped(Decoupled(new DRAMWriteBeat(p)))
+    val wrBusy  = Output(Bool())
 
-    val axiAwAddr  = Output(UInt(ScarfConfig.AddrWidth.W))
-    val axiAwLen   = Output(UInt(8.W))
-    val axiAwValid = Output(Bool())
-    val axiAwReady = Input(Bool())
-    val axiWData   = Output(UInt(ScarfConfig.AXIDataWidth.W))
-    val axiWValid  = Output(Bool())
-    val axiWReady  = Input(Bool())
-    val axiWLast   = Output(Bool())
+    // Hardware telemetry pulses
+    val rdBeatFire  = Output(Bool())
+    val wrBeatFire  = Output(Bool())
+    val stallCycle  = Output(Bool())
+
+    val axi     = new AXI4MasterPorts(p)
   })
 
-  // Read channel FSM
-  val sRdIdle :: sRdAddr :: sRdData :: Nil = Enum(3)
-  val rdState = RegInit(sRdIdle)
-  val rdAddr  = RegInit(0.U(ScarfConfig.AddrWidth.W))
-  val rdLen   = RegInit(0.U(8.W))
-  val rdCount = RegInit(0.U(8.W))
+  // ── Independent AXI4 Read Channel FSM + Zero-Mux Shift-Down Skid Buffer ──
+  // slot0 drives io.rdData directly from pure FF Q-pins (ZERO output 2:1 mux!),
+  // and sRdDrain drains slot0/slot1 cleanly so io.rdCmd.ready is a pure FF Q-pin.
+  val sRdIdle :: sRdAddr :: sRdData :: sRdDrain :: Nil = Enum(4)
+  val rdState   = RegInit(sRdIdle)
+  val rdIdleReg = RegInit(true.B)
+  val rdAddr    = RegInit(0.U(p.addrWidth.W))
+  val rdLen     = RegInit(0.U(8.W))
 
-  io.readReq.ready  := rdState === sRdIdle
-  io.readResp.valid := rdState === sRdData && io.axiRValid
-  io.readResp.bits  := DontCare
+  val slot0Valid = RegInit(false.B)
+  val slot0Data  = RegInit(0.U(p.axiDataWidth.W))
+  val slot0Last  = RegInit(false.B)
+  val slot1Valid = RegInit(false.B)
+  val slot1Data  = RegInit(0.U(p.axiDataWidth.W))
+  val slot1Last  = RegInit(false.B)
 
-  io.axiArAddr  := rdAddr
-  io.axiArLen   := rdLen
-  io.axiArValid := rdState === sRdAddr
-  io.axiRReady  := rdState === sRdData
+  val skidCanEnq = !slot1Valid
+  val skidEnq    = rdState === sRdData && io.axi.rValid && skidCanEnq
+  val skidDeq    = slot0Valid && io.rdData.ready
+
+  // Decouple 257-bit slot1Data/slot1Last write enable from io.rdData.ready (skidDeq)
+  // so tileEngine/state -> io.rdData.ready NEVER drives a 257-FF fanout cone!
+  when(skidEnq) {
+    slot1Data := io.axi.rData
+    slot1Last := io.axi.rLast
+  }
+  when(skidDeq) {
+    when(slot1Valid) {
+      slot0Valid := true.B
+      slot0Data  := slot1Data
+      slot0Last  := slot1Last
+      slot1Valid := skidEnq
+    }.elsewhen(skidEnq) {
+      slot0Valid := true.B
+      slot0Data  := io.axi.rData
+      slot0Last  := io.axi.rLast
+    }.otherwise {
+      slot0Valid := false.B
+    }
+  }.elsewhen(skidEnq) {
+    when(!slot0Valid) {
+      slot0Valid := true.B
+      slot0Data  := io.axi.rData
+      slot0Last  := io.axi.rLast
+    }.otherwise {
+      slot1Valid := true.B
+    }
+  }
+
+  io.rdCmd.ready     := rdIdleReg
+  io.axi.arValid     := rdState === sRdAddr
+  io.axi.arAddr      := rdAddr
+  io.axi.arLen       := rdLen
+
+  io.rdData.valid     := slot0Valid
+  io.rdData.bits.data := slot0Data
+  io.rdData.bits.last := slot0Last
+  io.axi.rReady       := rdState === sRdData && skidCanEnq
 
   switch(rdState) {
     is(sRdIdle) {
-      when(io.readReq.valid) {
-        rdAddr  := io.readReq.bits.addr
-        rdLen   := io.readReq.bits.burstLen
-        rdCount := 0.U
-        rdState := sRdAddr
+      when(io.rdCmd.valid) {
+        rdAddr    := io.rdCmd.bits.addr
+        rdLen     := io.rdCmd.bits.burstLen
+        rdIdleReg := false.B
+        rdState   := sRdAddr
       }
     }
     is(sRdAddr) {
-      when(io.axiArReady) { rdState := sRdData }
+      when(io.axi.arReady) {
+        rdState := sRdData
+      }
     }
     is(sRdData) {
-      when(io.axiRValid && io.readResp.ready) {
-        io.readResp.bits.data := io.axiRData
-        io.readResp.bits.last := io.axiRLast
-        when(io.axiRLast) { rdState := sRdIdle }
+      when(skidEnq && io.axi.rLast) {
+        rdState := sRdDrain
+      }
+    }
+    is(sRdDrain) {
+      when(!slot0Valid || (skidDeq && !slot1Valid)) {
+        rdIdleReg := true.B
+        rdState   := sRdIdle
       }
     }
   }
 
-  // Write channel FSM
-  val sWrIdle :: sWrAddr :: sWrData :: Nil = Enum(3)
+  // ── Independent AXI4 Write Channel FSM ──
+  val sWrIdle :: sWrAddr :: sWrData :: sWrResp :: Nil = Enum(4)
   val wrState = RegInit(sWrIdle)
-  val wrAddr  = RegInit(0.U(ScarfConfig.AddrWidth.W))
+  val wrAddr  = RegInit(0.U(p.addrWidth.W))
   val wrLen   = RegInit(0.U(8.W))
-  val wrCount = RegInit(0.U(8.W))
 
-  io.writeReq.ready := wrState === sWrIdle
-  io.writeDone      := false.B
+  io.wrCmd.ready  := wrState === sWrIdle
+  io.axi.awValid  := wrState === sWrAddr
+  io.axi.awAddr   := wrAddr
+  io.axi.awLen    := wrLen
 
-  io.axiAwAddr  := wrAddr
-  io.axiAwLen   := wrLen
-  io.axiAwValid := wrState === sWrAddr
-  io.axiWData   := io.writeReq.bits.data
-  io.axiWValid  := wrState === sWrData && io.writeReq.valid
-  io.axiWLast   := wrCount === wrLen
+  io.axi.wValid   := wrState === sWrData && io.wrBeat.valid
+  io.axi.wData    := io.wrBeat.bits.data
+  io.axi.wLast    := io.wrBeat.bits.last
+  io.wrBeat.ready := wrState === sWrData && io.axi.wReady
+
+  io.axi.bReady   := wrState === sWrResp
+  io.wrBusy       := wrState =/= sWrIdle
 
   switch(wrState) {
     is(sWrIdle) {
-      when(io.writeReq.valid) {
-        wrAddr  := io.writeReq.bits.addr
-        wrLen   := io.writeReq.bits.burstLen
-        wrCount := 0.U
+      when(io.wrCmd.fire) {
+        wrAddr  := io.wrCmd.bits.addr
+        wrLen   := io.wrCmd.bits.burstLen
         wrState := sWrAddr
       }
     }
     is(sWrAddr) {
-      when(io.axiAwReady) { wrState := sWrData }
+      when(io.axi.awReady) {
+        wrState := sWrData
+      }
     }
     is(sWrData) {
-      when(io.axiWReady && io.axiWValid) {
-        wrCount := wrCount + 1.U
-        when(wrCount === wrLen) {
-          wrState     := sWrIdle
-          io.writeDone := true.B
-        }
+      when(io.wrBeat.fire && io.wrBeat.bits.last) {
+        wrState := sWrResp
+      }
+    }
+    is(sWrResp) {
+      when(io.axi.bValid) {
+        wrState := sWrIdle
       }
     }
   }
-}
 
-class DRAMReadReq extends Bundle {
-  val addr     = UInt(ScarfConfig.AddrWidth.W)
-  val burstLen = UInt(8.W)
-}
-
-class DRAMReadResp extends Bundle {
-  val data = UInt(ScarfConfig.AXIDataWidth.W)
-  val last = Bool()
-}
-
-class DRAMWriteReq extends Bundle {
-  val addr     = UInt(ScarfConfig.AddrWidth.W)
-  val data     = UInt(ScarfConfig.AXIDataWidth.W)
-  val burstLen = UInt(8.W)
+  io.rdBeatFire := io.rdData.fire
+  io.wrBeatFire := io.wrBeat.fire
+  io.stallCycle := (rdState === sRdData && !io.axi.rValid) ||
+                   (rdState === sRdAddr && !io.axi.arReady) ||
+                   (wrState === sWrData && io.wrBeat.valid && !io.axi.wReady)
 }

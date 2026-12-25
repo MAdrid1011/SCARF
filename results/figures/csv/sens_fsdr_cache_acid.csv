@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),FSDR Guided (%)
+__xlabel__,FSDR CAM Entries (N),,
+__caption__,,(b) ACID,
+__ymode__,,variation,variation
+,8,43.66,81.6
+,16,44.12,85.4
+,32,44.05,85.2
+,64,43.77,84.0
+,128,43.51,82.4

@@ -1,0 +1,7 @@
+group,label,Power (mW)
+__caption__,,(b) Subsystem Power (mW)
+MMCU,Power (mW),765.2
+SRAM SPM,Power (mW),140.6
+GGU,Power (mW),1370.0
+Tile FSDR,Power (mW),79.9
+MVU Ctrl,Power (mW),93.2

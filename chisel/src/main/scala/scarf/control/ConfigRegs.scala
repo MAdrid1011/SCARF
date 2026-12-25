@@ -2,173 +2,198 @@ package scarf.control
 
 import chisel3._
 import chisel3.util._
-import scarf.{ScarfConfig, ModelConfig}
+import scarf.{ScarfParams, RuntimeConfig, PerfCounters, FixedPoint}
 
 /**
- * ConfigRegs — MMIO-mapped Configuration Register File.
- *
- * All model differences (TranSplat/MVSplat/DepthSplat) captured here.
- * Written by host CPU via AXI4-Lite before inference starts.
- */
-class ConfigRegs extends Module {
+  * ConfigRegs — Clean MMIO Configuration & Performance Counter Register File.
+  *
+  * Address Map (word-aligned byte offsets, 12-bit address space):
+  *   0x000: CTRL             [0]=startPulse, [1]=frameFlushFSDR
+  *   0x004: STATUS (RO)      [0]=busy, [1]=done, [3:2]=activeStage
+  *   0x008: INST_BASE_ADDR
+  *   0x00C: INST_COUNT
+  *   0x010: FSDR_CFG         [0]=en, [5:1]=hammingThresh, [8:6]=contractShift, [18:9]=gammaQ10
+  *   0x014: SAES_CFG         [0]=en, [5:1]=tileSize, [10:6]=l0Anchors, [15:11]=l1Anchors
+  *   0x018: SAES_FEAT_VAR_TH (Q8.24)
+  *   0x01C: SAES_DEPTH_VAR_TH(Q16.16)
+  *   0x020: SAES_BETAS       [15:0]=invBetaXSqQ8, [31:16]=invBetaFSqQ8
+  *   0x024: SAES_INV_BETA_D  [15:0]=invBetaDQ8
+  *   0x028: TILE_FEAT_BASE
+  *   0x02C: TGT_FEAT_BASE
+  *   0x030: DEPTH_CAND_BASE
+  *   0x034: GAUSS_OUT_BASE
+  *   0x038: TILE_UNET_K      [15:0]=tileUnetK, [31:16]=tileS3HeadK
+  *   0x03C: TILE_S3_CFG      [15:0]=tileS3HeadN, [18:16]=shDegree, [22:19]=numViews
+  *   0x040..0x04C: CAM_INV_FX, CAM_INV_FY, CAM_CX, CAM_CY (Q16.16)
+  *   0x050..0x07C: CAM_EXTRINSICS[0..11] (Q16.16)
+  *
+  *   0x100..0x17C: Read-only 64-bit / 32-bit Hardware Performance Counters!
+  */
+class ConfigRegs(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
-    val writeAddr  = Input(UInt(8.W))
-    val writeData  = Input(UInt(32.W))
-    val writeEn    = Input(Bool())
-    val readAddr   = Input(UInt(8.W))
-    val readData   = Output(UInt(32.W))
-    val config     = Output(new ModelConfig)
-    val configValid = Output(Bool())
+    val wrEn   = Input(Bool())
+    val wrAddr = Input(UInt(12.W))
+    val wrData = Input(UInt(32.W))
+
+    val rdAddr = Input(UInt(12.W))
+    val rdData = Output(UInt(32.W))
+
+    // Control pulses
+    val startPulse = Output(Bool())
+    val flushFSDR  = Output(Bool())
+
+    // Status inputs
+    val busy        = Input(Bool())
+    val done        = Input(Bool())
+    val activeStage = Input(UInt(2.W))
+    val perf        = Input(new PerfCounters)
+
+    // Decoded runtime configuration
+    val config = Output(new RuntimeConfig(p))
   })
 
-  val numDepthCandidates = RegInit(64.U(8.W))
-  val featureDim         = RegInit(256.U(9.W))
-  val imageH             = RegInit(256.U(10.W))
-  val imageW             = RegInit(256.U(10.W))
-  val tileSize           = RegInit(4.U(4.W))
-  val cnnLayers          = RegInit(6.U(8.W))
-  val transformerLayers  = RegInit(6.U(4.W))
-  val normGroups         = RegInit(8.U(4.W))
-  val shDegree           = RegInit(4.U(3.W))
-  val hasDINOv2          = RegInit(false.B)
-  val dinov2Layers       = RegInit(0.U(6.W))
-  val saesFeatureVar     = RegInit(0.U(16.W))
-  val saesCrossCheck     = RegInit(0.U(16.W))
-  val saesDepthStd       = RegInit(0.U(16.W))
-  val saesEnabled        = RegInit(true.B)
-  val fsdrEnabled        = RegInit(true.B)
-  val fsdrCacheSize      = RegInit(512.U(10.W))
-  val fsdrHammingThresh  = RegInit(3.U(4.W))
-  val fsdrDepthValidThresh = RegInit(102.U(10.W))
-  val payloadBase        = RegInit("h80000000".U(32.W))
-  val payloadBytes       = RegInit(0.U(32.W))
-  val payloadTensorCount = RegInit(0.U(16.W))
-  val numGaussians       = RegInit(0.U(32.W))
-  val payloadFeatureOffset = RegInit(0.U(32.W))
-  val payloadDepthOffset = RegInit(0.U(32.W))
-  val payloadCandidateOffset = RegInit(0.U(32.W))
-  val payloadProbabilityOffset = RegInit(0.U(32.W))
-  val payloadFeatureBytes = RegInit(0.U(32.W))
-  val payloadDepthBytes = RegInit(0.U(32.W))
-  val payloadCandidateBytes = RegInit(0.U(32.W))
-  val payloadProbabilityBytes = RegInit(0.U(32.W))
-  val payloadSAESRouteOffset = RegInit(0.U(32.W))
-  val payloadSAESRouteBytes = RegInit(0.U(32.W))
-  val payloadValid       = RegInit(false.B)
-  val configValidReg     = RegInit(false.B)
+  val cfg = RegInit({
+    val init = Wire(new RuntimeConfig(p))
+    init.instBaseAddr        := 0.U
+    init.instCount           := 0.U
+    init.fsdrEnabled         := true.B
+    init.fsdrHammingThresh   := 3.U
+    init.fsdrContractShift   := 2.U      // R = 4 => D / 4
+    init.fsdrDepthGammaQ10   := 102.U    // ~0.10 in Q0.10
+    init.saesEnabled         := true.B
+    init.saesTileSize        := 4.U
+    // Default tau_f = 0.20 in Q8.24 = round(0.20 * 2^24) = 3355443
+    init.saesFeatVarThresh   := 3355443.U
+    // Default tau_d = 0.10 => tau_d^2 = 0.01 in Q16.16 = round(0.01 * 65536) = 655
+    init.saesDepthVarThresh  := 655.U
+    init.saesL0Anchors       := 4.U
+    init.saesL1Anchors       := 8.U
+    init.saesInvBetaXSqQ8    := 1024.U   // 1 / 0.5^2 = 4.0 in Q8.8
+    init.saesInvBetaFSqQ8    := 25600.U  // 1 / 0.1^2 = 100.0 in Q8.8
+    init.saesInvBetaDQ8      := 256.U    // 1 / 1.0 = 1.0 in Q8.8
+    init.tileFeatBaseAddr    := 0.U
+    init.tgtFeatBaseAddr     := 0.U
+    init.depthCandBaseAddr   := 0.U
+    init.gaussianOutBaseAddr := 0.U
+    init.tileUnetK           := 128.U
+    init.tileS3HeadK         := 128.U
+    init.tileS3HeadN         := 96.U
+    init.shDegree            := 4.U
+    init.numViews            := 2.U
+    // Default identity pinhole camera (fx=fy=256 => inv_f = 1/256 = 256 in Q16.16, cx=cy=128)
+    init.camInvFx            := 256.S(32.W)
+    init.camInvFy            := 256.S(32.W)
+    init.camCx               := (128 << 16).S(32.W)
+    init.camCy               := (128 << 16).S(32.W)
+    for (i <- 0 until 12) {
+      init.camExtrinsics(i) := (if (i == 0 || i == 4 || i == 8) FixedPoint.Q16_16_ONE.S(32.W) else 0.S(32.W))
+    }
+    init
+  })
 
-  when(io.writeEn) {
-    switch(io.writeAddr) {
-      is(0x00.U) { numDepthCandidates := io.writeData(7, 0) }
-      is(0x04.U) { featureDim := io.writeData(8, 0) }
-      is(0x08.U) { imageH := io.writeData(9, 0) }
-      is(0x0C.U) { imageW := io.writeData(9, 0) }
-      is(0x10.U) { tileSize := io.writeData(3, 0) }
-      is(0x14.U) { cnnLayers := io.writeData(7, 0) }
-      is(0x18.U) { transformerLayers := io.writeData(3, 0) }
-      is(0x1C.U) { normGroups := io.writeData(3, 0) }
-      is(0x20.U) { shDegree := io.writeData(2, 0) }
-      is(0x24.U) { hasDINOv2 := io.writeData(0) }
-      is(0x28.U) { saesFeatureVar := io.writeData(15, 0) }
-      is(0x2C.U) { saesCrossCheck := io.writeData(15, 0) }
-      is(0x30.U) { saesDepthStd := io.writeData(15, 0) }
-      is(0x34.U) { saesEnabled := io.writeData(0) }
-      is(0x38.U) { fsdrEnabled := io.writeData(0) }
-      is(0x3C.U) { fsdrCacheSize := io.writeData(9, 0) }
-      is(0x40.U) { fsdrHammingThresh := io.writeData(3, 0) }
-      is(0x44.U) { configValidReg := io.writeData(0) }
-      is(0x48.U) { fsdrDepthValidThresh := io.writeData(9, 0) }
-      is(0x4C.U) { payloadBase := io.writeData }
-      is(0x50.U) { payloadBytes := io.writeData }
-      is(0x54.U) { payloadTensorCount := io.writeData(15, 0) }
-      is(0x58.U) { numGaussians := io.writeData }
-      is(0x60.U) { payloadValid := io.writeData(0) }
-      is(0x64.U) { payloadFeatureOffset := io.writeData }
-      is(0x68.U) { payloadDepthOffset := io.writeData }
-      is(0x6C.U) { payloadProbabilityOffset := io.writeData }
-      is(0x70.U) { payloadCandidateOffset := io.writeData }
-      is(0x74.U) { payloadFeatureBytes := io.writeData }
-      is(0x78.U) { payloadDepthBytes := io.writeData }
-      is(0x7C.U) { payloadCandidateBytes := io.writeData }
-      is(0x80.U) { payloadProbabilityBytes := io.writeData }
-      is(0x84.U) { dinov2Layers := io.writeData(5, 0) }
-      is(0x88.U) { payloadSAESRouteOffset := io.writeData }
-      is(0x8C.U) { payloadSAESRouteBytes := io.writeData }
+  val startReg = RegInit(false.B)
+  val flushReg = RegInit(false.B)
+  startReg := false.B
+  flushReg := false.B
+
+  when(io.wrEn) {
+    switch(io.wrAddr) {
+      is("h000".U) {
+        startReg := io.wrData(0)
+        flushReg := io.wrData(1)
+      }
+      is("h008".U) { cfg.instBaseAddr := io.wrData }
+      is("h00C".U) { cfg.instCount    := io.wrData(15, 0) }
+      is("h010".U) {
+        cfg.fsdrEnabled       := io.wrData(0)
+        cfg.fsdrHammingThresh := io.wrData(5, 1)
+        cfg.fsdrContractShift := io.wrData(8, 6)
+        cfg.fsdrDepthGammaQ10 := io.wrData(18, 9)
+      }
+      is("h014".U) {
+        cfg.saesEnabled   := io.wrData(0)
+        cfg.saesTileSize  := io.wrData(5, 1)
+        cfg.saesL0Anchors := io.wrData(10, 6)
+        cfg.saesL1Anchors := io.wrData(15, 11)
+      }
+      is("h018".U) { cfg.saesFeatVarThresh  := io.wrData }
+      is("h01C".U) { cfg.saesDepthVarThresh := io.wrData }
+      is("h020".U) {
+        cfg.saesInvBetaXSqQ8 := io.wrData(15, 0)
+        cfg.saesInvBetaFSqQ8 := io.wrData(31, 16)
+      }
+      is("h024".U) { cfg.saesInvBetaDQ8 := io.wrData(15, 0) }
+      is("h028".U) { cfg.tileFeatBaseAddr    := io.wrData }
+      is("h02C".U) { cfg.tgtFeatBaseAddr     := io.wrData }
+      is("h030".U) { cfg.depthCandBaseAddr   := io.wrData }
+      is("h034".U) { cfg.gaussianOutBaseAddr := io.wrData }
+      is("h038".U) {
+        cfg.tileUnetK   := io.wrData(15, 0)
+        cfg.tileS3HeadK := io.wrData(31, 16)
+      }
+      is("h03C".U) {
+        cfg.tileS3HeadN := io.wrData(15, 0)
+        cfg.shDegree    := io.wrData(18, 16)
+        cfg.numViews    := io.wrData(22, 19)
+      }
+      is("h040".U) { cfg.camInvFx := io.wrData.asSInt }
+      is("h044".U) { cfg.camInvFy := io.wrData.asSInt }
+      is("h048".U) { cfg.camCx    := io.wrData.asSInt }
+      is("h04C".U) { cfg.camCy    := io.wrData.asSInt }
+    }
+    for (i <- 0 until 12) {
+      when(io.wrAddr === ("h050".U + (i * 4).U)) {
+        cfg.camExtrinsics(i) := io.wrData.asSInt
+      }
     }
   }
 
-  io.readData := 0.U(32.W)
-  switch(io.readAddr) {
-    is(0x00.U) { io.readData := Cat(0.U(24.W), numDepthCandidates) }
-    is(0x04.U) { io.readData := Cat(0.U(23.W), featureDim) }
-    is(0x08.U) { io.readData := Cat(0.U(22.W), imageH) }
-    is(0x0C.U) { io.readData := Cat(0.U(22.W), imageW) }
-    is(0x10.U) { io.readData := Cat(0.U(28.W), tileSize) }
-    is(0x14.U) { io.readData := Cat(0.U(24.W), cnnLayers) }
-    is(0x18.U) { io.readData := Cat(0.U(28.W), transformerLayers) }
-    is(0x1C.U) { io.readData := Cat(0.U(28.W), normGroups) }
-    is(0x20.U) { io.readData := Cat(0.U(29.W), shDegree) }
-    is(0x24.U) { io.readData := Cat(0.U(31.W), hasDINOv2.asUInt) }
-    is(0x28.U) { io.readData := Cat(0.U(16.W), saesFeatureVar) }
-    is(0x2C.U) { io.readData := Cat(0.U(16.W), saesCrossCheck) }
-    is(0x30.U) { io.readData := Cat(0.U(16.W), saesDepthStd) }
-    is(0x34.U) { io.readData := Cat(0.U(31.W), saesEnabled.asUInt) }
-    is(0x38.U) { io.readData := Cat(0.U(31.W), fsdrEnabled.asUInt) }
-    is(0x3C.U) { io.readData := Cat(0.U(22.W), fsdrCacheSize) }
-    is(0x40.U) { io.readData := Cat(0.U(28.W), fsdrHammingThresh) }
-    is(0x44.U) { io.readData := Cat(0.U(31.W), configValidReg.asUInt) }
-    is(0x48.U) { io.readData := Cat(0.U(22.W), fsdrDepthValidThresh) }
-    is(0x4C.U) { io.readData := payloadBase }
-    is(0x50.U) { io.readData := payloadBytes }
-    is(0x54.U) { io.readData := Cat(0.U(16.W), payloadTensorCount) }
-    is(0x58.U) { io.readData := numGaussians }
-    is(0x60.U) { io.readData := Cat(0.U(31.W), payloadValid.asUInt) }
-    is(0x64.U) { io.readData := payloadFeatureOffset }
-    is(0x68.U) { io.readData := payloadDepthOffset }
-    is(0x6C.U) { io.readData := payloadProbabilityOffset }
-    is(0x70.U) { io.readData := payloadCandidateOffset }
-    is(0x74.U) { io.readData := payloadFeatureBytes }
-    is(0x78.U) { io.readData := payloadDepthBytes }
-    is(0x7C.U) { io.readData := payloadCandidateBytes }
-    is(0x80.U) { io.readData := payloadProbabilityBytes }
-    is(0x84.U) { io.readData := Cat(0.U(26.W), dinov2Layers) }
-    is(0x88.U) { io.readData := payloadSAESRouteOffset }
-    is(0x8C.U) { io.readData := payloadSAESRouteBytes }
-  }
+  io.startPulse := startReg
+  io.flushFSDR  := flushReg
+  io.config     := cfg
 
-  io.config.numDepthCandidates := numDepthCandidates
-  io.config.featureDim         := featureDim
-  io.config.imageH             := imageH
-  io.config.imageW             := imageW
-  io.config.tileSize           := tileSize
-  io.config.cnnLayers          := cnnLayers
-  io.config.transformerLayers  := transformerLayers
-  io.config.normGroups         := normGroups
-  io.config.shDegree           := shDegree
-  io.config.hasDINOv2          := hasDINOv2
-  io.config.dinov2Layers       := dinov2Layers
-  io.config.saesFeatureVarThresh := saesFeatureVar
-  io.config.saesCrossCheckThresh := saesCrossCheck
-  io.config.saesDepthStdThresh   := saesDepthStd
-  io.config.saesEnabled        := saesEnabled
-  io.config.fsdrEnabled        := fsdrEnabled
-  io.config.fsdrCacheSize      := fsdrCacheSize
-  io.config.fsdrHammingThresh  := fsdrHammingThresh
-  io.config.fsdrDepthValidThresh := fsdrDepthValidThresh
-  io.config.payloadBase        := payloadBase
-  io.config.payloadBytes       := payloadBytes
-  io.config.payloadTensorCount := payloadTensorCount
-  io.config.numGaussians       := numGaussians
-  io.config.payloadFeatureOffset := payloadFeatureOffset
-  io.config.payloadDepthOffset := payloadDepthOffset
-  io.config.payloadCandidateOffset := payloadCandidateOffset
-  io.config.payloadProbabilityOffset := payloadProbabilityOffset
-  io.config.payloadFeatureBytes := payloadFeatureBytes
-  io.config.payloadDepthBytes := payloadDepthBytes
-  io.config.payloadCandidateBytes := payloadCandidateBytes
-  io.config.payloadProbabilityBytes := payloadProbabilityBytes
-  io.config.payloadSAESRouteOffset := payloadSAESRouteOffset
-  io.config.payloadSAESRouteBytes := payloadSAESRouteBytes
-  io.config.payloadValid       := payloadValid
-  io.configValid               := configValidReg
+  // ── MMIO Readback (Status + Performance Counters) ──
+  io.rdData := MuxLookup(io.rdAddr, 0.U(32.W))(Seq(
+    "h004".U -> Cat(0.U(28.W), io.activeStage, io.done, io.busy),
+    "h008".U -> cfg.instBaseAddr,
+    "h00C".U -> cfg.instCount.pad(32),
+    "h100".U -> io.perf.totalCycles(31, 0),
+    "h104".U -> io.perf.totalCycles(63, 32),
+    "h108".U -> io.perf.s1Cycles(31, 0),
+    "h10C".U -> io.perf.s1Cycles(63, 32),
+    "h110".U -> io.perf.s2Cycles(31, 0),
+    "h114".U -> io.perf.s2Cycles(63, 32),
+    "h118".U -> io.perf.s3Cycles(31, 0),
+    "h11C".U -> io.perf.s3Cycles(63, 32),
+    "h120".U -> io.perf.s4TailCycles(31, 0),
+    "h124".U -> io.perf.s4TailCycles(63, 32),
+    "h128".U -> io.perf.mmcuActiveS1(31, 0),
+    "h12C".U -> io.perf.mmcuActiveS1(63, 32),
+    "h130".U -> io.perf.mmcuActiveS2(31, 0),
+    "h134".U -> io.perf.mmcuActiveS2(63, 32),
+    "h138".U -> io.perf.mmcuActiveS3(31, 0),
+    "h13C".U -> io.perf.mmcuActiveS3(63, 32),
+    "h140".U -> io.perf.gguActiveCycles(31, 0),
+    "h144".U -> io.perf.gguOverlappedCycles(31, 0),
+    "h148".U -> io.perf.dramReadBeats(31, 0),
+    "h14C".U -> io.perf.dramReadBeats(63, 32),
+    "h150".U -> io.perf.dramWriteBeats(31, 0),
+    "h154".U -> io.perf.dramWriteBeats(63, 32),
+    "h158".U -> io.perf.dramStallCycles(31, 0),
+    "h15C".U -> io.perf.fsdrQueries,
+    "h160".U -> io.perf.fsdrHits,
+    "h164".U -> io.perf.fsdrMisses,
+    "h168".U -> io.perf.fsdrLocalRejects,
+    "h16C".U -> io.perf.fsdrCandsFull(31, 0),
+    "h170".U -> io.perf.fsdrCandsExec(31, 0),
+    "h174".U -> io.perf.saesTilesTotal,
+    "h178".U -> io.perf.saesL0Tiles,
+    "h17C".U -> io.perf.saesL1Tiles,
+    "h180".U -> io.perf.saesFullTiles,
+    "h184".U -> io.perf.gaussiansBaseline,
+    "h188".U -> io.perf.gaussiansEmitted,
+    "h18C".U -> io.perf.mmcuBusyS1(31, 0),
+    "h190".U -> io.perf.mmcuBusyS2(31, 0),
+    "h194".U -> io.perf.mmcuBusyS3(31, 0),
+  ))
 }

@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),Gaussians Saved (%)
+__xlabel__,Depth Std Threshold (tau_d),,
+__caption__,,(c) DL3DV,
+__ymode__,,variation,variation
+,0.01,26.42,28.2
+,0.05,26.9,30.5
+,0.10,26.99,31.6
+,0.20,27.87,36.8
+,0.50,30.63,50.0

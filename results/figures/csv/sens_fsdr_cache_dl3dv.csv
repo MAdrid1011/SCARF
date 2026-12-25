@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),FSDR Guided (%)
+__xlabel__,FSDR CAM Entries (N),,
+__caption__,,(c) DL3DV,
+__ymode__,,variation,variation
+,8,26.14,75.2
+,16,26.91,82.3
+,32,26.99,83.0
+,64,27.05,83.2
+,128,27.19,84.4
