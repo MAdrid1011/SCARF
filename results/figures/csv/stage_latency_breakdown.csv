@@ -1,0 +1,73 @@
+group,bar,segment,major_group,minor_group,Latency at 1 GHz (ms)
+Re10K-Tran,Vanilla,S1: Feature Ext.,Re10K,Tran,12.169
+Re10K-Tran,Vanilla,S2: Depth Pred.,Re10K,Tran,20.986
+Re10K-Tran,Vanilla,S3: Materialize,Re10K,Tran,8.415
+Re10K-Tran,Vanilla,S4: GGU Tail,Re10K,Tran,0.0
+Re10K-Tran,SCARF,S1: Feature Ext.,Re10K,Tran,12.169
+Re10K-Tran,SCARF,S2: Depth Pred.,Re10K,Tran,5.658
+Re10K-Tran,SCARF,S3: Materialize,Re10K,Tran,5.996
+Re10K-Tran,SCARF,S4: GGU Tail,Re10K,Tran,0.0
+Re10K-MVS,Vanilla,S1: Feature Ext.,Re10K,MVS,12.169
+Re10K-MVS,Vanilla,S2: Depth Pred.,Re10K,MVS,20.888
+Re10K-MVS,Vanilla,S3: Materialize,Re10K,MVS,6.318
+Re10K-MVS,Vanilla,S4: GGU Tail,Re10K,MVS,0.0
+Re10K-MVS,SCARF,S1: Feature Ext.,Re10K,MVS,12.169
+Re10K-MVS,SCARF,S2: Depth Pred.,Re10K,MVS,5.159
+Re10K-MVS,SCARF,S3: Materialize,Re10K,MVS,4.343
+Re10K-MVS,SCARF,S4: GGU Tail,Re10K,MVS,0.0
+Re10K-Depth,Vanilla,S1: Feature Ext.,Re10K,Depth,19.13
+Re10K-Depth,Vanilla,S2: Depth Pred.,Re10K,Depth,41.889
+Re10K-Depth,Vanilla,S3: Materialize,Re10K,Depth,12.643
+Re10K-Depth,Vanilla,S4: GGU Tail,Re10K,Depth,0.0
+Re10K-Depth,SCARF,S1: Feature Ext.,Re10K,Depth,19.13
+Re10K-Depth,SCARF,S2: Depth Pred.,Re10K,Depth,8.164
+Re10K-Depth,SCARF,S3: Materialize,Re10K,Depth,8.085
+Re10K-Depth,SCARF,S4: GGU Tail,Re10K,Depth,0.0
+ACID-Tran,Vanilla,S1: Feature Ext.,ACID,Tran,12.169
+ACID-Tran,Vanilla,S2: Depth Pred.,ACID,Tran,20.986
+ACID-Tran,Vanilla,S3: Materialize,ACID,Tran,8.415
+ACID-Tran,Vanilla,S4: GGU Tail,ACID,Tran,0.0
+ACID-Tran,SCARF,S1: Feature Ext.,ACID,Tran,12.169
+ACID-Tran,SCARF,S2: Depth Pred.,ACID,Tran,5.281
+ACID-Tran,SCARF,S3: Materialize,ACID,Tran,5.252
+ACID-Tran,SCARF,S4: GGU Tail,ACID,Tran,0.0
+ACID-MVS,Vanilla,S1: Feature Ext.,ACID,MVS,12.169
+ACID-MVS,Vanilla,S2: Depth Pred.,ACID,MVS,20.888
+ACID-MVS,Vanilla,S3: Materialize,ACID,MVS,6.318
+ACID-MVS,Vanilla,S4: GGU Tail,ACID,MVS,0.0
+ACID-MVS,SCARF,S1: Feature Ext.,ACID,MVS,12.169
+ACID-MVS,SCARF,S2: Depth Pred.,ACID,MVS,4.892
+ACID-MVS,SCARF,S3: Materialize,ACID,MVS,3.687
+ACID-MVS,SCARF,S4: GGU Tail,ACID,MVS,0.0
+ACID-Depth,Vanilla,S1: Feature Ext.,ACID,Depth,19.13
+ACID-Depth,Vanilla,S2: Depth Pred.,ACID,Depth,41.889
+ACID-Depth,Vanilla,S3: Materialize,ACID,Depth,12.643
+ACID-Depth,Vanilla,S4: GGU Tail,ACID,Depth,0.0
+ACID-Depth,SCARF,S1: Feature Ext.,ACID,Depth,19.13
+ACID-Depth,SCARF,S2: Depth Pred.,ACID,Depth,7.317
+ACID-Depth,SCARF,S3: Materialize,ACID,Depth,6.554
+ACID-Depth,SCARF,S4: GGU Tail,ACID,Depth,0.0
+DL3DV-Tran,Vanilla,S1: Feature Ext.,DL3DV,Tran,19.347
+DL3DV-Tran,Vanilla,S2: Depth Pred.,DL3DV,Tran,31.887
+DL3DV-Tran,Vanilla,S3: Materialize,DL3DV,Tran,12.621
+DL3DV-Tran,Vanilla,S4: GGU Tail,DL3DV,Tran,0.0
+DL3DV-Tran,SCARF,S1: Feature Ext.,DL3DV,Tran,19.347
+DL3DV-Tran,SCARF,S2: Depth Pred.,DL3DV,Tran,9.004
+DL3DV-Tran,SCARF,S3: Materialize,DL3DV,Tran,8.699
+DL3DV-Tran,SCARF,S4: GGU Tail,DL3DV,Tran,0.0
+DL3DV-MVS,Vanilla,S1: Feature Ext.,DL3DV,MVS,19.347
+DL3DV-MVS,Vanilla,S2: Depth Pred.,DL3DV,MVS,31.74
+DL3DV-MVS,Vanilla,S3: Materialize,DL3DV,MVS,9.476
+DL3DV-MVS,Vanilla,S4: GGU Tail,DL3DV,MVS,0.0
+DL3DV-MVS,SCARF,S1: Feature Ext.,DL3DV,MVS,19.347
+DL3DV-MVS,SCARF,S2: Depth Pred.,DL3DV,MVS,8.583
+DL3DV-MVS,SCARF,S3: Materialize,DL3DV,MVS,6.493
+DL3DV-MVS,SCARF,S4: GGU Tail,DL3DV,MVS,0.0
+DL3DV-Depth,Vanilla,S1: Feature Ext.,DL3DV,Depth,30.385
+DL3DV-Depth,Vanilla,S2: Depth Pred.,DL3DV,Depth,62.831
+DL3DV-Depth,Vanilla,S3: Materialize,DL3DV,Depth,18.962
+DL3DV-Depth,Vanilla,S4: GGU Tail,DL3DV,Depth,0.0
+DL3DV-Depth,SCARF,S1: Feature Ext.,DL3DV,Depth,30.385
+DL3DV-Depth,SCARF,S2: Depth Pred.,DL3DV,Depth,14.99
+DL3DV-Depth,SCARF,S3: Materialize,DL3DV,Depth,12.225
+DL3DV-Depth,SCARF,S4: GGU Tail,DL3DV,Depth,0.0

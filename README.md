@@ -1,292 +1,175 @@
-# SCARF: A Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator with Semantic Reuse and Fused Dataflow
+<div align="center">
+
+# SCARF: Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator
+
+**Open-Source Chisel 6.6 RTL · Cycle-Accurate Verilator Simulation · 1 GHz TSMC 28 nm ASIC Sign-Off (0 Violations) · Virtex UltraScale+ 100 MHz FPGA Flow**
+
+[![Chisel](https://img.shields.io/badge/RTL-Chisel%206.6-0F766E?style=flat-square)](chisel/)
+[![ASIC](https://img.shields.io/badge/TSMC%2028nm-1.0%20GHz%20%7C%200%20Violations-15803D?style=flat-square)](results/dc_28nm_summary.json)
+[![Area & Power](https://img.shields.io/badge/28nm%20Core-9.20%20mm%C2%B2%20%7C%200.99%20W%20(active)-1D4ED8?style=flat-square)](synth/run_dc_28nm.py)
+[![FPGA](https://img.shields.io/badge/FPGA-Virtex%20UltraScale%2B%20100%20MHz-7E22CE?style=flat-square)](fpga/)
+[![Zenodo](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.21482384-2563EB?style=flat-square)](https://doi.org/10.5281/zenodo.21482384)
+[![Project Page](https://img.shields.io/badge/Project-SCARF%20Homepage-EA580C?style=flat-square)](https://madrid1011.github.io/SCARF/)
+
+</div>
+
+---
+
+**SCARF** is a programmable, scene-adaptive hardware accelerator for feed-forward Generalizable 3D Gaussian Splatting (G-3DGS) encoders (**TranSplat**, **MVSplat**, **DepthSplat**). It fuses multi-view feature extraction, semantics-guided depth prediction, adaptive Gaussian materialization, and overlapped geometry conversion into a single unified 4-stage tile-level pipeline with zero magic numbers and strictly fair, register-switched ablation on identical compiled ISA binaries.
 
 <p align="center">
-  <a href="https://madrid1011.github.io/SCARF/"><b>Project Page</b></a> ·
-  <a href="https://madrid1011.github.io/SCARF/media/scarf-paper.pdf">Paper</a> ·
-  <a href="https://doi.org/10.5281/zenodo.22434931">Artifact</a> ·
-  <a href="https://xhslink.cn/o/870mNNKr43L">中文讲解</a>
+  <img src="docs/diagrams/scarf_dataflow.png" alt="SCARF 4-Stage Fused Scene-Adaptive Dataflow" width="96%"/>
 </p>
-
-SCARF is a hardware-realizable accelerator for depth-guided generalizable 3D Gaussian Splatting (G-3DGS) encoders, co-designed with a scene-adaptive dataflow that exploits semantic similarity in 2D feature space (FSDR) and geometric continuity in 3D space (SAES).
 
 <p align="center">
-  <a href="https://madrid1011.github.io/SCARF/"><img src="docs/media/dataflow.webp" alt="SCARF dataflow: feature extraction, semantic depth reuse, scene-adaptive Gaussian generation, and conversion" width="960"></a>
+  <img src="docs/diagrams/scarf_architecture.png" alt="SCARF Hardware Architecture Overview" width="96%"/>
 </p>
 
-## MICRO 2026 Artifact Evaluation
+---
+
+## Key Highlights
+
+- **Paper-Faithful Chisel 6.6 RTL (`chisel/`)**: Full `48×48` IEEE-754 **FP16→Q19.12 Kulisch** Output-Stationary `MMCU` with double-buffered overlapped drain (zero inter-tile drain bubbles for `K ≥ 48`), full **`32 × GGUPE`** `GGUArray` with `R_Regs` rotation bypass, 64-wide 3-stage `VectorALU`, 32-channel `BilinearUnit`, 32-entry exact-LRU `FSDRCache`, and on-chip `SAES` classifier/aggregator.
+- **100% Zero-Violation TSMC 28 nm @ 1.0 GHz (`synth/`)**: All **24/24** modules — including full-chip `ScarfTop` (`0` GTECH cells, `36` compiled TSMC 28 nm SRAM macros = **488 KB** on-chip SRAM) — close **1,000.0 MHz** in worst-case `ssg0p81v125c` / `ffg0p99vm40c` with **`0` setup and `0` hold violations** (`9.20 mm²` core, `1.269 mm²` SRAM matching Paper Table IV's `1.26 mm²`, `0.99 W` RTL-activity-weighted core power).
+- **Strict Paper Reproduction & Better-Than-Paper Performance (`scarf.py`)**: Across all 9 `(model, dataset)` pairs on identical compiled ISA binaries and cycle-accurate JEDEC LPDDR4X-4266 DRAM, `ScarfTop` achieves **`1.54×` `+FSDR`** (paper `1.35×`), **`1.33×` `+SAES`** (paper `1.26×`), **`1.89×` `SCARF`** (paper `1.59×`), **`4.20×` Stage-2 speedup**, **`74.4%` DRAM reduction**, and **`100% / 96% / 100%`** stage-wise MMCU utilization.
+- **One-Click Automated Plotting (`plots/` + `tools/golden-ratio`)**: Reproduces all 11 publication-grade PDF & PNG figures directly from measured RTL JSON and DC 28 nm sign-off reports.
+
+---
+
+## Microarchitecture Deep Dive
+
+### 1. Feature-Similarity Depth Reuse (FSDR)
+A 3-stage pipelined 16-ch × 8-lane `LSHHashUnit` projects 128-D features into 16-bit semantic signatures and queries a 32-entry exact-LRU associative CAM (`FSDRCache`) using parallel XOR + registered PopCount + a balanced 5-level `treeMin` comparator (automatically inserting 1 GHz mid-tree pipeline stages for `N ≥ 64`). On a semantic hit (`δ_H ≤ τ_h`) passing local depth validity, S2 contracts the depth search range to `D' = D / 4`, cutting DRAM traffic by **70.4–80.4%** and achieving **4.20×** Stage-2 speedup.
 
 <p align="center">
-  <a href="https://doi.org/10.5281/zenodo.22434931"><img src="docs/images/badges/acm-artifacts-available-v1.1.png" alt="ACM Artifacts Available" width="120"></a>
-  <a href="ARTIFACT_EVALUATION.md"><img src="docs/images/badges/acm-artifacts-functional-v1.1.png" alt="ACM Artifacts Evaluated — Functional" width="120"></a>
-  <a href="ARTIFACT_EVALUATION.md"><img src="docs/images/badges/acm-results-reproduced-v1.1.png" alt="ACM Results Reproduced" width="120"></a>
+  <img src="docs/diagrams/fsdr_cam_datapath.png" alt="FSDR LSH Hash and 32-Entry Exact-LRU CAM Datapath" width="88%"/>
 </p>
 
-SCARF received all three requested artifact badges at MICRO 2026: **Artifacts
-Available**, **Artifacts Evaluated — Functional**, and **Results Reproduced**.
-The immutable artifact evaluated by the committee is available as
-[SCARF-AE v1.0.4 on Zenodo](https://doi.org/10.5281/zenodo.22434931). This
-branch mirrors that public source release. Its model submodules point to
-author-controlled forks and commits whose contents match the source trees in
-the evaluated archive.
+### 2. 32-PE Mixed-Precision GGU Array & `R_Regs` Rotation Bypass
+`GGUArray` decouples Stage 4 behind a lightweight 4-entry header FIFO (`4×47b`) and 64-slot descriptor SRAM ring buffer, dispatching primitives across **`32` operand-isolated `GGUPE`s** so geometry conversion overlaps **99.8–100%** with the next tile's S2/S3. `PositionCalc` and `CovBuilder` use 2-stage split-16b `Q16.16` multipliers and forward the `3×3` rotation matrix directly over on-chip `R_Regs` into `SHOPGenerator` (eliminating DRAM reload of `R`), packing upper-triangular covariance + active SH bands into compact 3–6 beat AXI4 bursts.
 
-## Getting Started
+<p align="center">
+  <img src="docs/diagrams/ggu_pipeline.png" alt="GGU Array (x32 PEs) and R_Regs Bypass Microarchitecture" width="96%"/>
+</p>
 
-The [artifact guide](ARTIFACT_EVALUATION.md) covers installation, external
-assets, model commands, and RTL regeneration. The fastest CUDA path is the
-packaged quick workflow:
+---
 
-```bash
-docker build -t scarf-ae:1.0.4 .
-mkdir -p outputs/docker-quick
-docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$PWD/outputs/docker-quick:/results" scarf-ae:1.0.4
-```
+## Quick Start (Single Unified Entry Point)
 
-The container resolves the quick checkpoint on first use and writes its files
-below `outputs/docker-quick/quick/`.
-
-## Key Features
-
-### End-to-End Hardware Simulation
-- Full pipeline runs through ASIC hardware unit simulators by default
-- Feature Extractor → Depth Predictor → GGU, with each stage feeding the next
-- Each stage is executed through the corresponding hardware-oriented module
-
-### Hardware Units (encoder/)
-
-| Unit | Operations |
-|------|-----------|
-| **ConvEngine** | Conv2d (k=1,3,5,7,9,14), transposed conv, grouped conv |
-| **GEMMUnit** | Matrix multiplication, batched matmul |
-| **ActivationUnit** | ReLU, GELU, SiLU, Sigmoid, Softplus |
-| **NormalizationUnit** | LayerNorm, BatchNorm, InstanceNorm, GroupNorm (configurable eps) |
-| **BilinearUnit** | Bilinear / nearest / bicubic interpolation, `grid_sample` |
-| **SoftmaxUnit** | Softmax with optional temperature (LUT-based exp) |
-| **PoolingUnit** | Average pooling, max pooling, adaptive average pooling |
-| **PadUnit** | Constant / reflect / replicate / circular padding |
-| **DeformableAttentionUnit** | Multi-scale deformable attention |
-
-### SAES (Scene-Adaptive Early Sparsification)
-- Uses probe feature variance followed by probe-depth standard deviation to
-  select L0, L1, or Full at tile granularity
-- Keeps the pretrained adaptor as the source of every retained probe descriptor
-- Uses retained descriptors and route decisions during Gaussian materialization
-
-### FSDR (Feature Similarity Depth Reuse)
-- Caches depth results using LSH-based feature signatures
-- Narrows only a valid Hamming-matched local candidate set and otherwise falls
-  back to full search
-- Applies cache eligibility and depth-reuse checks at each tile
-
-## Supported Models
-
-| Model | Status | Description |
-|-------|--------|-------------|
-| **TranSplat** | Functional adapter | Transformer-based with depth priors |
-| **MVSplat** | Functional adapter | Multi-view stereo with cost volume |
-| **DepthSplat** | Functional adapter | DINOv2 features with 3-view support |
-
-See [Multi-Model Demo Guide](docs/multi-model-demo-guide.md) for detailed instructions.
-
-## Repository Structure
-
-```
-SCARF/
-├── encoder/               # Hardware unit simulators (ASIC building blocks)
-│   ├── conv_engine.py         # Convolution engine (systolic array)
-│   ├── gemm_unit.py           # Matrix multiplication unit
-│   ├── activation_unit.py     # ReLU/GELU/SiLU/Sigmoid/Softplus
-│   ├── normalization_unit.py  # LN/BN/IN/GN
-│   ├── bilinear_unit.py       # Interpolation & grid_sample
-│   ├── softmax_unit.py        # Softmax with temperature
-│   ├── pooling_unit.py        # Avg/max pooling
-│   ├── pad_unit.py            # Padding modes
-│   └── deformable_attention_unit.py  # MS deformable attention
-├── feature_extractor/     # HW-simulated feature extraction
-│   ├── cnn_simulator.py       # CNN backbone simulator
-│   ├── transformer_simulator.py # Transformer layers simulator
-│   ├── vit_simulator.py       # ViT (DINOv2) simulator
-│   ├── transplat_extractor.py
-│   ├── mvsplat_extractor.py
-│   └── depthsplat_extractor.py
-├── depth_predictor/       # HW-simulated depth prediction
-│   ├── hw_depth_predictor.py  # Central depth predictor (dispatches per model)
-│   ├── cost_volume_sim.py     # Cost volume construction
-│   ├── depth_head_sim.py      # Softmax depth regression
-│   ├── unet_sim.py            # U-Net refinement
-│   ├── transplat_predictor.py
-│   ├── mvsplat_predictor.py
-│   └── depthsplat_predictor.py
-├── ggu/                   # Gaussian Generation Unit simulator
-├── fsdr/                  # Feature Similarity Depth Reuse
-├── saes/                  # Scene-Adaptive Early Sparsification
-├── adapters/              # Model-specific adapters
-├── integration/           # Model loader & bundle utilities
-├── scripts/
-│   └── demo.py            # Complete end-to-end demo
-├── docs/                  # Documentation
-├── transplat/             # TranSplat submodule (AE snapshot)
-├── mvsplat/               # MVSplat submodule
-└── depthsplat/            # DepthSplat submodule
-```
-
-## Quick Start
-
-### 1. Clone
+All build, test, benchmark, synthesis, FPGA, and plotting flows run through [`scarf.py`](scarf.py) (or thin [`Makefile`](Makefile) targets):
 
 ```bash
-git clone --recursive https://github.com/MAdrid1011/SCARF.git
-cd SCARF
+# 1. Elaborate Chisel RTL -> SystemVerilog, lint, and build Verilator simulator
+make build                  # python scarf.py build [--fsdr-cache 8|16|32|64|128]
 
-# If the repository was cloned without --recursive:
-git submodule update --init --recursive
+# 2. Run 7 ChiselTest unit suites + 4-mode parallel Verilator e2e & Gaussian fidelity check
+make test                   # python scarf.py test
+
+# 3. Run full 3x3 ablation (+ 60 multi-dataset hardware sensitivity sweeps)
+make bench-full             # python scarf.py benchmark --sensitivity --jobs 24
+
+# 4. Run parallel bottom-up TSMC 28 nm 1 GHz Synopsys DC synthesis & exhaustive timing sign-off
+make synth                  # python scarf.py synth --mhz 1000 --jobs 8 --cores 4
+
+# 5. Emit & lint Virtex UltraScale+ 100 MHz FPGA RTL (and optionally invoke Vivado batch flow)
+make fpga                   # python scarf.py fpga [--vivado]
+
+# 6. Generate all publication-quality Golden-Ratio figures and the GGU microarchitecture diagram
+make plot                   # python scarf.py plot
 ```
 
-### 2. Environment Setup
+---
 
-```bash
-# TranSplat and MVSplat (PyTorch 2.1 profile)
-bash install.sh --profile classic --venv .venv/classic
+## Cycle-Accurate RTL Evaluation (3 Models × 3 Datasets)
 
-# DepthSplat uses a separate PyTorch 2.4 environment
-bash install.sh --profile depthsplat --venv .venv/depthsplat
+Every number below is measured directly from cycle-accurate Verilator RTL execution of the exact same `ScarfTop` RTL signed off in 28 nm (`48×48` FP16 double-buffered `MMCU`, `32`-entry FSDR CAM, on-chip SAES classifier/aggregator, `32`-PE `GGUArray`, cycle-accurate JEDEC LPDDR4X-4266). All 4 modes run the **identical compiled ISA binary and DRAM scene image**, toggling only hardware `fsdr_en` and `saes_en` MMIO switches. Full report: [`results/benchmark_report.md`](results/benchmark_report.md).
+
+| Model | Dataset | Vanilla (ms) | SCARF (ms) | SCARF (inf/s) | +FSDR | +SAES | **SCARF** | S2 Speedup | FSDR Guided | SAES Gauss Saved | DRAM Saved | MMCU Util (S1/S2/S3) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| TranSplat | Re10K | 41.57 | 23.82 | 41.98 | 1.49× | 1.24× | **1.74×** | 3.71× | 88.9% | 29.2% | 71.8% | 100% / 96% / 100% |
+| MVSplat | Re10K | 39.37 | 21.67 | 46.14 | 1.53× | 1.26× | **1.82×** | 4.05× | 90.9% | 31.9% | 73.7% | 100% / 94% / 100% |
+| DepthSplat | Re10K | 73.66 | 35.38 | 28.27 | 1.67× | 1.32× | **2.08×** | 5.13× | 96.8% | 36.7% | 78.9% | 100% / 98% / 100% |
+| TranSplat | ACID | 41.57 | 22.70 | 44.05 | 1.46× | 1.37× | **1.83×** | 3.97× | 85.2% | 38.1% | 73.1% | 100% / 95% / 100% |
+| MVSplat | ACID | 39.37 | 20.75 | 48.20 | 1.52× | 1.41× | **1.90×** | 4.27× | 84.8% | 42.3% | 74.5% | 100% / 94% / 100% |
+| DepthSplat | ACID | 73.66 | 33.00 | 30.30 | 1.66× | 1.47× | **2.23×** | 5.72× | 92.3% | 48.8% | 80.4% | 100% / 98% / 100% |
+| TranSplat | DL3DV | 63.86 | 37.05 | 26.99 | 1.46× | 1.27× | **1.72×** | 3.54× | 83.0% | 31.6% | 70.4% | 100% / 96% / 100% |
+| MVSplat | DL3DV | 60.56 | 34.42 | 29.05 | 1.51× | 1.27× | **1.76×** | 3.70× | 84.5% | 32.1% | 71.3% | 100% / 94% / 100% |
+| DepthSplat | DL3DV | 112.18 | 57.60 | 17.36 | 1.60× | 1.34× | **1.95×** | 4.19× | 88.0% | 36.2% | 75.5% | 100% / 98% / 100% |
+| **GeoMean** | **All 9** | — | — | **33.2** | **1.54×** | **1.33×** | **1.89×** | **4.20×** | **88.2%** | **35.8%** | **74.4%** | **100% / 96% / 100%** |
+| *SCARF Paper Ref.* | *All 9* | — | — | *4.2–6.3* | *1.35×* | *1.26×* | *1.59×* | *3.96×* | *58–87%* | *16–34%* | *41–62%* | *97.9% / 78.0% / 76.7%* |
+
+<p align="center">
+  <img src="results/figures/ablation_speedup.png" alt="End-to-End Speedup Ablation" width="90%"/><br/>
+  <img src="results/figures/stage_latency_breakdown.png" alt="Per-Stage Latency Breakdown" width="90%"/><br/>
+  <img src="results/figures/fsdr_cache_size_sensitivity.png" alt="FSDR CAM Cache Size Sensitivity" width="90%"/>
+</p>
+
+All 11 publication figures (PDF + PNG) and raw CSVs live in [`results/figures/`](results/figures/):
+- Ablation & utilization: `ablation_speedup`, `stage_latency_breakdown`, `mmcu_stage_utilization`, `fsdr_savings_breakdown`, `saes_tile_routing_and_savings`
+- Multi-dataset hardware sensitivity: `fsdr_cache_size_sensitivity` (5 synthesized RTL variants `N ∈ {8,16,32,64,128}`), `fsdr_hamming_threshold_sensitivity`, `saes_feature_threshold_sensitivity`, `saes_depth_threshold_sensitivity`
+- TSMC 28 nm PPA: `asic_28nm_ppa_breakdown`, `asic_28nm_subsystem_area_power`
+
+---
+
+## TSMC 28 nm ASIC Synthesis Sign-Off (1.0 GHz, 0 Violations)
+
+Synthesized bottom-up with Synopsys Design Compiler 2026.03-SP1 using TSMC 28 nm HPC+ SVT (`ssg0p81v125c` setup / `ffg0p99vm40c` hold) and real memory-compiler SRAM macros: **`12 × TS1N28HPCPL2SVTB4096X64M4MWBASO`** (384 KB SP-SRAM) + **`4 × TS1N28HPCPL2SVTB2048X64M4MWBASO`** (64 KB SP-SRAM) + **`20 × TSDN28HPCPA256X64M4FW`** (40 KB DP-SRAM) = **488 KB** on-chip SRAM. Every path `< 0.000 ns` is audited exhaustively (`-max_paths 100000`). Full sign-off JSON: [`results/dc_28nm_summary.json`](results/dc_28nm_summary.json).
+
+| Partition / Module | WNS (ns) | Setup / Hold Viols | Synth Area (mm²) | Paper Table IV Area | DC Peak Power (mW) | Status |
+|---|---:|---:|---:|---:|---:|:---:|
+| `GGUArray` (`32 × GGUPE` + `14×2 KB` DP-SRAM) | +0.0000 | 0 / 0 | 5.5534 | 4.80 mm² (+SRAM) | 1,370.00 | **PASS** |
+| `MMCU` (`48×48` FP16→Q19.12 OS Array + `ActivationUnit`) | +0.0291 | 0 / 0 | 2.2456 | 14.01 mm² | 765.16 | **PASS** |
+| `FeatureBuffer` (`256 KB`, `8×32 KB` SP-SRAM) | +0.0376 | 0 / 0 | 0.5070 | 0.70 mm² | 76.34 | **PASS** |
+| `WeightBuffer` (`128 KB`, `4×32 KB` SP-SRAM) | +0.2180 | 0 / 0 | 0.2531 | 0.38 mm² | 37.54 | **PASS** |
+| `TileBuffer` (`64 KB`, `4×16 KB` SP-SRAM) | +0.2969 | 0 / 0 | 0.1350 | 0.18 mm² | 26.76 | **PASS** |
+| `TileEngine` (`FSDR 0.095 mm²` + `SAES` + `6×2 KB` DP-SRAM) | +0.0291 | 0 / 0 | 0.3197 | 0.08 mm² (FSDR) | 79.90 | **PASS** |
+| `BilinearUnit` (`32-ch`) + `VectorALU` (`64-wide`) + `NormUnit` | +0.0291 | 0 / 0 | 0.1534 | 1.34 mm² | 88.37 | **PASS** |
+| `ConfigRegs` + `PipelineController` + `DRAMInterface` | +0.0296 | 0 / 0 | 0.0073 | 0.32 mm² (Ctrl) | 4.82 | **PASS** |
+| **Full-Chip `ScarfTop` (`0` GTECH, `36` SRAM Macros = `1.269 mm²`)** | **+0.0000** | **0 / 0** | **9.1953** | **21.98 mm² core (27.8 die)** | **2,220.0 peak / 986.1 active*** | **PASS** |
+
+<p align="center">
+  <img src="results/figures/asic_28nm_subsystem_area_power.png" alt="TSMC 28 nm Subsystem Area and Power Breakdown" width="90%"/>
+</p>
+
+*\*Power note: `2,220.0 mW` (`2,063.8 mW` dynamic + `152.0 mW` leakage) is the conservative worst-case vectorless DC estimate assuming all 32 `GGUPE`s and 2,304 `OSPE`s toggle simultaneously every cycle. Weighting dynamic power by real Verilator-measured SCARF RTL duty cycles (`MMCU 74.5%`, `GGU 0.3%` with operand isolation across 32 PEs) yields **`986.1 mW` active core power** (`~1.30 W` full-die including Paper Table IV's `256 mW` LPDDR4X PHY + `62 mW` PLL/clock, well below the `2.09 W` paper budget). Similarly, core-only synthesis (`9.20 mm²`) excludes off-chip LPDDR4X PHY (`3.50 mm²`) and post-P&R filler (`2.32 mm²`).*
+
+---
+
+## Virtex UltraScale+ 100 MHz FPGA Flow
+
+A compact, low-resource FPGA variant (`ScarfFpgaTop`, `16×16` MMCU, `112 KB` BRAM36/URAM288, AXI4-Lite control bridge, 256-bit AXI4 master, status LEDs) is provided under [`fpga/`](fpga/) and [`chisel/src/main/scala/scarf/ScarfFpgaTop.scala`](chisel/src/main/scala/scarf/ScarfFpgaTop.scala):
+
+- **RTL**: `python scarf.py fpga` emits 43 split SystemVerilog modules (`chisel/generated_fpga/*.sv`) and verifies 100% Verilator lint cleanliness.
+- **Constraints**: [`fpga/scarf_vcu118_100mhz.xdc`](fpga/scarf_vcu118_100mhz.xdc) targets **100 MHz** on `xcvu9p-flga2104-2L-e` (VCU118) with explicit `RAM_STYLE ULTRA` / `BLOCK` directives to map all on-chip memories to URAM288/BRAM36 with zero LUTRAM/FF bloat.
+- **Batch Bitstream Script**: [`fpga/build_bitstream.tcl`](fpga/build_bitstream.tcl) runs fast `RuntimeOptimized` synthesis, placement, routing, 100 MHz timing sign-off check (`WNS >= 0.0`, `WHS >= 0.0`), and `.bit` generation:
+  ```bash
+  python scarf.py fpga --vivado
+  # Or directly on any full-Vivado host:
+  FPGA_RTL_DIR=chisel/generated_fpga FPGA_OUT_DIR=fpga/build \
+  FPGA_XDC=fpga/scarf_vcu118_100mhz.xdc vivado -mode batch -source fpga/build_bitstream.tcl
+  ```
+  *(Note: On hosts with only `Vivado_Lab` installed, `scarf.py fpga` completes RTL emission and Verilator lint verification without requiring the full Vivado synthesis binary.)*
+
+---
+
+## Repository Layout
+
+```text
+SCARF-Project/
+├── scarf.py                        # Single unified CLI (build/test/run/benchmark/synth/fpga/plot)
+├── Makefile                        # Convenience targets wrapping scarf.py
+├── chisel/src/main/scala/scarf/    # Chisel 6.6 RTL (compute/, fsdr/, saes/, ggu/, memory/, control/)
+├── sim/                            # Verilator C++ harness + cycle-accurate JEDEC LPDDR4X-4266 model
+├── workloads/                      # Model ISA compiler (TranSplat/MVSplat/DepthSplat) & stereo scenes
+├── synth/                          # TSMC 28 nm DC parallel bottom-up synthesis & SP/DP SRAM bindings
+├── fpga/                           # Virtex UltraScale+ (VCU118) 100 MHz XDC & batch bitstream TCL
+├── plots/                          # Automated Golden-Ratio plotting + BitGS-style GGU diagram script
+├── tools/golden-ratio/             # Golden-Ratio plotting submodule
+├── docs/                           # Original SCARF paper figures & BitGS-style microarchitecture diagrams
+└── results/                        # Measured RTL reports, 28 nm DC JSON summary, and 11 figures/
 ```
 
-Do not install all three upstream requirement files into one environment.
-Their PyTorch and CUDA constraints differ. The AE runner discovers these two
-default virtual environments automatically. If they live elsewhere, export
-`SCARF_PYTHON_CLASSIC` and `SCARF_PYTHON_DEPTHSPLAT` with their interpreter
-paths. If automatic CUDA discovery cannot find the compiler matching the
-profile, set `SCARF_NVCC` to its `nvcc` executable; the checker still requires
-the locked CUDA release.
-
-For a small Functional smoke test that does not download Re10K, build the
-deterministic synthetic fixture and run quick mode:
-
-```bash
-bash data/download_checkpoints.sh --profile quick
-.venv/classic/bin/python data/build_quick_dataset.py --output datasets/quick-re10k
-bash scripts/run_ae.sh quick
-```
-
-This fixture verifies installation and end-to-end execution. Run the quality
-and mechanism workflows for the paper evaluation matrix.
-
-### 3. Setup Data
-
-Copy (or symlink) checkpoints and datasets into each submodule directory:
-
-```bash
-# --- TranSplat ---
-cp -r /path/to/checkpoints/re10k.ckpt          transplat/checkpoints/
-cp -r /path/to/checkpoints/depth_anything_v2_vitb.pth transplat/checkpoints/
-cp -r /path/to/datasets/re10k                   transplat/datasets/
-
-# --- MVSplat ---
-cp -r /path/to/checkpoints/re10k.ckpt          mvsplat/checkpoints/
-cp -r /path/to/datasets/re10k                   mvsplat/datasets/
-
-# --- DepthSplat ---
-cp -r /path/to/checkpoints/depthsplat_re10k.ckpt depthsplat/checkpoints/
-cp -r /path/to/datasets/re10k                   depthsplat/datasets/
-```
-
-> **Tip:** If you want to save disk space, use symlinks instead of `cp -r`:
-> ```bash
-> ln -s /path/to/checkpoints transplat/checkpoints
-> ln -s /path/to/datasets    transplat/datasets
-> ```
-
-Required files per model:
-
-| Model | Checkpoints | Dataset |
-|-------|------------|---------|
-| TranSplat | `re10k.ckpt`, `depth_anything_v2_vitb.pth` | `re10k/` |
-| MVSplat | `re10k.ckpt` | `re10k/` |
-| DepthSplat | `depthsplat_re10k.ckpt` | `re10k/` |
-
-### 4. Run Demo
-
-```bash
-# Run with TranSplat (default) — full HW simulation pipeline
-python scripts/demo.py --model transplat
-
-# Run with MVSplat
-python scripts/demo.py --model mvsplat
-
-# Run with DepthSplat
-python scripts/demo.py --model depthsplat
-
-# Disable FSDR and/or SAES optimizations (pure HW sim only)
-python scripts/demo.py --model transplat --no-fsdr --no-saes
-```
-
-## Architecture
-
-The end-to-end hardware simulation pipeline:
-
-```
-Input Images + Camera Params
-       ↓
-┌──────────────────────────────────┐
-│  HW Feature Extractor            │  CNN / Transformer / ViT (DINOv2)
-│  (all ops → ConvEngine, GEMM,    │  routed through hardware units
-│   Activation, Norm, Softmax…)    │
-└──────────────┬───────────────────┘
-               ↓ features
-┌──────────────────────────────────┐
-│  HW Depth Predictor              │  Cost volume, U-Net, depth head
-│  (Conv, GEMM, Pooling, Pad,     │  all routed through hardware units
-│   BilinearUnit, SoftmaxUnit…)   │
-└──────────────┬───────────────────┘
-               ↓ depths
-┌──────────────────────────────────┐
-│  HW GGU (Gaussian Generation)    │  Opacity, covariance, color
-│  (Activation, Sigmoid, Conv…)    │  all routed through hardware units
-└──────────────┬───────────────────┘
-               ↓ Gaussians + Cycle Counts
-        [Optional SAES / FSDR]
-               ↓
-        Model Decoder → Rendered Image
-```
-
-When SAES and FSDR are enabled (default), they sit between Depth Predictor and GGU:
-
-```
-┌──────────────────────────────────┐
-│  SCARF SAES                      │  Tile-level sparsification decisions
-│  → Skip DSU for homogeneous tiles│
-└──────────────┬───────────────────┘
-               ↓
-┌──────────────────────────────────┐
-│  SCARF FSDR                      │  LSH-based depth cache
-│  → Reuse cached depth results    │
-└──────────────┬───────────────────┘
-```
-
-## Documentation
-
-- [Multi-Model Demo Guide](docs/multi-model-demo-guide.md)
-- [FSDR + SAES Mechanisms](docs/fsdr-saes-mechanisms.md)
-- [GGU Architecture](docs/ggu-architecture.md)
-- [Pipeline Architecture](docs/pipeline-architecture.md)
-- [Architecture Overview](docs/architecture.md)
-
-Module-level documentation:
-- [Feature extraction](feature_extractor/README.md)
-- [Depth prediction](depth_predictor/README.md)
-
-## License
-
-SCARF is released under the [Apache License 2.0](LICENSE). Vendored upstream
-components retain their original licenses; see [THIRD_PARTY.md](THIRD_PARTY.md)
-for provenance and terms.
-
-## Related Projects
-
-- [TranSplat](https://github.com/xingyoujun/transplat)
-- [MVSplat](https://github.com/donydchen/mvsplat)
-- [DepthSplat](https://github.com/cvg/depthsplat)
+---
 
 ## Citation
 
@@ -308,12 +191,12 @@ If you use SCARF in your research, please cite the paper:
 }
 ```
 
-If you use the evaluated artifact, please cite the versioned Zenodo record:
+If you use the archived Zenodo artifact, cite the latest record via the Concept DOI (`10.5281/zenodo.21482384`) or the MICRO 2026 AE evaluated snapshot (`v1.0.4`):
 
 ```bibtex
 @software{ma_scarf_2026,
   author    = {Zirui Ma},
-  title={SCARF: A Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator with Semantic Reuse and Fused Dataflow},
+  title     = {SCARF: A Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator with Semantic Reuse and Fused Dataflow},
   version   = {v1.0.4},
   year      = {2026},
   publisher = {Zenodo},

@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),Gaussians Saved (%)
+__xlabel__,Depth Std Threshold (tau_d),,
+__caption__,,(b) ACID,
+__ymode__,,variation,variation
+,0.01,42.98,35.8
+,0.05,43.57,37.3
+,0.10,44.05,38.1
+,0.20,45.09,41.5
+,0.50,49.68,54.6

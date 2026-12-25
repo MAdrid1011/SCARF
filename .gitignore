@@ -232,9 +232,24 @@ TOOLS.md
 .DS_Store
 .vscode/
 
-# Generated Verilog files (Chisel output)
+# Generated Verilog files (Chisel output), Verilator, DC, & Vivado build artifacts
 generated/
+chisel/*.sv
 chisel/generated/
+chisel/generated_c*/
+chisel/generated_split/
+chisel/generated_fpga/
+sim/build/
+synth/build/
+fpga/build/
+results/gauss_dumps/
+Synopsys_stack_trace_*.txt
+crte_*.txt
+lc_output.txt
+lc_command.log
+filenames.log
+default.svf
+command.log
 
 # Vendored / cached model weights (torch.hub downloads)
 hub/

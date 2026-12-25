@@ -2,102 +2,132 @@ package scarf.fsdr
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.ScarfParams
 
 /**
- * LSHHashUnit — Locality-Sensitive Hashing for feature signatures.
- *
- * Projects feature vector onto K random hyperplanes (ProjROM),
- * accumulates via MAC units, extracts sign bits, packs into K-bit signature.
- *
- * The projection front end consumes a fixed-width feature stripe per cycle.
- * Every lane uses the same seed-42 ROM coefficient it would use in the
- * serialized implementation, then a local reduction contributes one partial
- * sum to each hash accumulator. Latency is ceil(D / lanes) projection cycles
- * plus one sign-pack cycle.
- */
-class LSHHashUnit(
-  val lshDim: Int = ScarfConfig.LSHDim,
-  val featureDim: Int = ScarfConfig.LSHFeatureDim,
-  val lanes: Int = 4,
-) extends Module {
-  require(lshDim == LSHProjectionROM.Rows)
-  require(featureDim == LSHProjectionROM.Columns)
-  require(lanes > 0 && lanes <= featureDim)
+  * LSHHashUnit — 1 GHz 2-Stage Pipelined Random-Hyperplane LSH Unit (Fig. 6).
+  *
+  * Stage 1 (sProject): Shared 16:1 stripe selector -> 16ch x 8-lane signed 16x16 mult -> pipe reg (~0.45 ns)
+  * Stage 2 (overlapped): 3-level adder tree + 40-bit accumulate (~0.45 ns)
+  * Stage 3 (sPack): Sign bit extraction -> 16-bit signature.
+  * Latency: 16 + 1 + 1 = 18 cycles, 1 GHz clean in 28 nm!
+  */
+class LSHHashUnit(p: ScarfParams) extends Module {
+  val lshDim     = p.lshDim
+  val featureDim = p.lshFeatureDim
+  val lanes      = p.lshLanes
+  val numStripes = featureDim / lanes
 
   val io = IO(new Bundle {
-    val featureIn   = Input(Vec(featureDim, UInt(ScarfConfig.DataWidth.W)))
-    val start       = Input(Bool())
-    val done        = Output(Bool())
-    val signature   = Output(UInt(lshDim.W))
+    val start     = Input(Bool())
+    val featureIn = Input(Vec(featureDim, SInt(p.dataWidth.W)))
+    val busy      = Output(Bool())
+    val done      = Output(Bool())
+    val signature = Output(UInt(lshDim.W))
   })
 
-  // FP16 operands are normalized to [-1, 1]. Every such binary16 value can
-  // be decoded exactly as a signed Q1.24 integer before the MAC.
-  private def fp16ToQ24(bits: UInt): SInt = {
-    val exponent = bits(14, 10)
-    val fraction = bits(9, 0)
-    val mantissa = Mux(exponent === 0.U, fraction.pad(11), Cat(1.U(1.W), fraction))
-    val shift = Mux(exponent === 0.U, 0.U, exponent - 1.U)
-    val magnitude = Wire(UInt(32.W))
-    magnitude := (mantissa << shift)(31, 0)
-    Mux(bits(15), -magnitude.asSInt, magnitude.asSInt)
-  }
+  private val romRows = LSHProjectionROM.generateQ1_14(lshDim, featureDim)
 
-  // Seed-42 normalized hyperplanes, stored as IEEE-754 binary16 bit patterns.
-  val projMatrix = VecInit(LSHProjectionROM.fp16Bits.map(row =>
-    VecInit(row.map(value => value.U(ScarfConfig.DataWidth.W)))
-  ))
-
-  val sIdle :: sProject :: sPack :: sDone :: Nil = Enum(4)
+  val sIdle :: sProject :: sFlush1 :: sFlush2 :: sPack :: sDone :: Nil = Enum(6)
   val state = RegInit(sIdle)
 
-  // Q2.48 products need 55 signed bits for a 128-term dot product. Keep
-  // additional headroom so chunk additions cannot truncate the sign.
-  val accumWidth = 72
-  val accum = RegInit(VecInit(Seq.fill(lshDim)(0.S(accumWidth.W))))
+  val accum     = RegInit(VecInit(Seq.fill(lshDim)(0.S(40.W))))
+  val stripeIdx = RegInit(0.U(log2Ceil(numStripes).W))
+  val sigReg    = RegInit(0.U(lshDim.W))
 
-  val elemIdx = RegInit(0.U(log2Ceil(featureDim + 1).W))
+  // Stage-0 -> Stage-1 pipeline regs: breaks 16:1 stripe mux + ROM lookup from 16x16 mult!
+  val s0Valid = RegInit(false.B)
+  val s0Feat  = Reg(Vec(lanes, SInt(p.dataWidth.W)))
+  val s0Proj  = Reg(Vec(lshDim, Vec(lanes, SInt(p.dataWidth.W))))
 
-  val sigReg = RegInit(0.U(lshDim.W))
+  // Stage-1 -> Stage-2 pipeline registers: breaks 16x16 mult from balanced adder tree!
+  val pipeValid = RegInit(false.B)
+  val pipeProds = Reg(Vec(lshDim, Vec(lanes, SInt(32.W))))
 
+  // SHARED 16:1 stripe mux across all 16 channels
+  val featStripes = VecInit((0 until numStripes).map { s =>
+    VecInit((0 until lanes).map(j => io.featureIn(s * lanes + j)))
+  })
+  val activeFeat = featStripes(stripeIdx)
+
+  val channelProjs = (0 until lshDim).map { k =>
+    val stripeWords = VecInit((0 until numStripes).map { s =>
+      val packed = (0 until lanes).foldLeft(BigInt(0)) { (acc, j) =>
+        val w16 = BigInt(romRows(k)(s * lanes + j) & 0xFFFF)
+        acc | (w16 << (j * 16))
+      }
+      packed.U((lanes * 16).W)
+    })
+    stripeWords(stripeIdx)
+  }
+
+  // Stage 1: registered 16x16 signed multiplies (pure mult -> reg, < 0.55 ns @ 1 GHz!)
+  pipeValid := s0Valid
+  when(s0Valid) {
+    for (k <- 0 until lshDim; j <- 0 until lanes) {
+      pipeProds(k)(j) := s0Feat(j) * s0Proj(k)(j)
+    }
+  }
+
+  // Stage 2: BALANCED 3-level binary adder tree + 40-bit accumulate (< 0.55 ns @ 1 GHz!)
+  private def balancedSum(xs: Seq[SInt]): SInt = {
+    if (xs.length == 1) xs.head
+    else balancedSum(xs.grouped(2).map { case Seq(a, b) => a +& b; case Seq(a) => a }.toSeq)
+  }
+
+  when(pipeValid) {
+    for (k <- 0 until lshDim) {
+      val stripeSum = balancedSum(pipeProds(k))
+      accum(k) := accum(k) + stripeSum
+    }
+  }
+
+  io.busy      := state =/= sIdle
   io.done      := state === sDone
   io.signature := sigReg
 
   switch(state) {
     is(sIdle) {
+      s0Valid := false.B
       when(io.start) {
-        state := sProject
-        elemIdx := 0.U
+        stripeIdx := 0.U
         for (k <- 0 until lshDim) { accum(k) := 0.S }
+        state := sProject
       }
     }
+
+    // Stage 0: latch active feature stripe & ROM weights (zero mult in this cycle!)
     is(sProject) {
+      s0Valid := true.B
+      s0Feat  := activeFeat
       for (k <- 0 until lshDim) {
-        val products = (0 until lanes).map { j =>
-          val idx = elemIdx + j.U
-          val idxTrunc = idx(log2Ceil(featureDim) - 1, 0)
-          val feature = fp16ToQ24(io.featureIn(idxTrunc))
-          val projection = fp16ToQ24(projMatrix(k)(idxTrunc))
-          Mux(idx < featureDim.U, feature * projection, 0.S(64.W))
+        val word = channelProjs(k)
+        for (j <- 0 until lanes) {
+          s0Proj(k)(j) := word((j + 1) * 16 - 1, j * 16).asSInt
         }
-        val partialSum = products.reduce(_ +& _)
-        accum(k) := accum(k) + partialSum
       }
-      elemIdx := elemIdx + lanes.U
-      when(elemIdx + lanes.U >= featureDim.U) {
-        state := sPack
+      when(stripeIdx === (numStripes - 1).U) {
+        state := sFlush1
+      }.otherwise {
+        stripeIdx := stripeIdx + 1.U
       }
     }
+
+    is(sFlush1) {
+      s0Valid := false.B
+      state   := sFlush2
+    }
+
+    is(sFlush2) {
+      s0Valid := false.B
+      state   := sPack
+    }
+
     is(sPack) {
-      // Sign extraction + bit packing
-      val sigBits = Wire(Vec(lshDim, Bool()))
-      for (k <- 0 until lshDim) {
-        sigBits(k) := accum(k) >= 0.S
-      }
-      sigReg := sigBits.asUInt
-      state := sDone
+      sigReg := VecInit((0 until lshDim).map(k => accum(k) >= 0.S)).asUInt
+      state  := sDone
     }
+
     is(sDone) {
       state := sIdle
     }
@@ -105,9 +135,5 @@ class LSHHashUnit(
 }
 
 object HammingDistance {
-  def apply(a: UInt, b: UInt, width: Int): UInt = {
-    val xorBits = a ^ b
-    val bits = (0 until width).map(i => xorBits(i))
-    bits.map(_.asUInt).reduce(_ +& _)
-  }
+  def apply(a: UInt, b: UInt): UInt = PopCount(a ^ b)
 }

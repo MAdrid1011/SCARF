@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),DRAM Traffic (MB)
+__xlabel__,Hamming Threshold (tau_h),,
+__caption__,,(b) ACID,
+__ymode__,,variation,variation
+,1,41.18,47.09
+,2,43.4,38.89
+,3,44.05,36.76
+,4,43.67,37.95
+,5,44.2,36.56

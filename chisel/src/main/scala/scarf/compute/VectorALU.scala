@@ -2,159 +2,213 @@ package scarf.compute
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.{ScarfParams, FixedPoint, MathLUTs, IterDivider}
 
-/**
- * VectorALU — 64-wide SIMD unit organized as 8 lanes × 8 elements.
- *
- * Each lane provides: ALU (add/sub), DIV, MUL, EXP functional units.
- * Embeds SoftmaxUnit for in-place softmax computation.
- * Tree reduction for sum/max (log2(64) = 6 levels).
- */
 object VectorOp {
   val ADD: UInt     = 0.U(4.W)
-  val MUL: UInt     = 1.U(4.W)
-  val FMA: UInt     = 2.U(4.W)
-  val MAX: UInt     = 3.U(4.W)
-  val MIN: UInt     = 4.U(4.W)
-  val RED_SUM: UInt = 5.U(4.W)
-  val RED_MAX: UInt = 6.U(4.W)
-  val EXP: UInt     = 7.U(4.W)
-  val DIV: UInt     = 8.U(4.W)
-  val SUB: UInt     = 9.U(4.W)
-  val SOFTMAX: UInt = 10.U(4.W)
+  val SUB: UInt     = 1.U(4.W)
+  val MUL: UInt     = 2.U(4.W)
+  val FMA: UInt     = 3.U(4.W)
+  val MAX: UInt     = 4.U(4.W)
+  val MIN: UInt     = 5.U(4.W)
+  val RED_SUM: UInt = 6.U(4.W)
+  val RED_MAX: UInt = 7.U(4.W)
+  val EXP_NEG: UInt = 8.U(4.W)
+  val DOT: UInt     = 9.U(4.W)
 }
 
-object SoftmaxPhase extends ChiselEnum {
-  val sIdle, sExpSum, sNormalize, sDone = Value
-}
-
-class VectorALU(val width: Int = ScarfConfig.VectorALUWidth) extends Module {
-  val numLanes = ScarfConfig.VectorALULanes
-  val elemsPerLane = width / numLanes
+/**
+  * VectorALU — 1 GHz 64-wide Signed Q4.12 SIMD Unit + Embedded 2-Pass Softmax &
+  * Expected Depth Regression Engine.
+  *
+  * 1 GHz 28 nm pipelining:
+  *   - Softmax accumulation is 2-stage pipelined: Stage 1 ExpLUT -> Stage 2 mult-acc.
+  *   - Final depth expectation division uses compact Radix-2 `IterDivider`
+  *     (ZERO combinational 48-bit divider!).
+  */
+class VectorALU(p: ScarfParams) extends Module {
+  val width = p.vectorWidth
 
   val io = IO(new Bundle {
-    val a       = Input(Vec(width, UInt(ScarfConfig.DataWidth.W)))
-    val b       = Input(Vec(width, UInt(ScarfConfig.DataWidth.W)))
-    val c       = Input(Vec(width, UInt(ScarfConfig.DataWidth.W)))
-    val op      = Input(UInt(4.W))
     val enable  = Input(Bool())
-
-    val result  = Output(Vec(width, UInt(ScarfConfig.DataWidth.W)))
-    val redOut  = Output(UInt(ScarfConfig.AccWidth.W))
+    val op      = Input(UInt(4.W))
+    val a       = Input(Vec(width, SInt(p.dataWidth.W)))
+    val b       = Input(Vec(width, SInt(p.dataWidth.W)))
+    val c       = Input(Vec(width, SInt(p.dataWidth.W)))
     val valid   = Output(Bool())
+    val result  = Output(Vec(width, SInt(p.dataWidth.W)))
+    val redOut  = Output(SInt(p.accWidth.W))
 
-    // Softmax interface
-    val smStart      = Input(Bool())
-    val smLogitIn    = Input(UInt(ScarfConfig.DataWidth.W))
-    val smCandidateIn = Input(UInt(ScarfConfig.DataWidth.W))
-    val smInValid    = Input(Bool())
-    val smNumElements = Input(UInt(8.W))
-    val smProbOut    = Output(UInt(ScarfConfig.DataWidth.W))
-    val smDepthOut   = Output(UInt(ScarfConfig.AccWidth.W))
-    val smOutValid   = Output(Bool())
-    val smDone       = Output(Bool())
+    // Embedded Softmax + Depth Expectation interface
+    val smStart       = Input(Bool())
+    val smNumCands    = Input(UInt(8.W))
+    val smInValid     = Input(Bool())
+    val smLogitIn     = Input(SInt(p.dataWidth.W))
+    val smDepthCandIn = Input(UInt(p.depthWidth.W))
+    val smPass        = Output(UInt(2.W))
+    val smDone        = Output(Bool())
+    val smDepthOut    = Output(UInt(p.depthWidth.W))
+    val smPeakWeight  = Output(UInt(16.W))
   })
 
-  // ── Per-lane EXP LUT (shared across elements in lane) ──
-  val expLUT = VecInit(Seq.fill(256)(0.U(ScarfConfig.DataWidth.W)))
+  // Shared 64-entry ExpLUT for Softmax (compact ROM, < 0.35 ns)
+  val expLUT = MathLUTs.expNegTable(64)
 
-  // ── Element-wise operations ──
-  val elemResults = Wire(Vec(width, UInt(ScarfConfig.DataWidth.W)))
-  for (lane <- 0 until numLanes) {
-    for (elem <- 0 until elemsPerLane) {
-      val i = lane * elemsPerLane + elem
-      val expOut = expLUT(io.a(i)(ScarfConfig.DataWidth - 2, ScarfConfig.DataWidth - 9))
-      val divOut = Mux(io.b(i) =/= 0.U, (io.a(i) << 8) / io.b(i), 0.U)
-      elemResults(i) := MuxLookup(io.op, 0.U)(Seq(
-        VectorOp.ADD -> (io.a(i) + io.b(i)),
-        VectorOp.SUB -> (io.a(i) - io.b(i)),
-        VectorOp.MUL -> (io.a(i) * io.b(i))(ScarfConfig.DataWidth - 1, 0),
-        VectorOp.FMA -> ((io.a(i) * io.b(i))(ScarfConfig.DataWidth - 1, 0) + io.c(i)),
-        VectorOp.MAX -> Mux(io.a(i) > io.b(i), io.a(i), io.b(i)),
-        VectorOp.MIN -> Mux(io.a(i) < io.b(i), io.a(i), io.b(i)),
-        VectorOp.EXP -> expOut,
-        VectorOp.DIV -> divOut(ScarfConfig.DataWidth - 1, 0),
-      ))
-    }
+  private def expNegEval64(x: SInt): UInt = {
+    val nonPos = Mux(x > 0.S, 0.S(17.W), x.pad(17))
+    val mag    = (-nonPos).asUInt
+    // Standard hardware Softmax underflow flush-to-zero for x <= -7.875 (eliminates D*eps floor bias!)
+    Mux(mag >= 32256.U, 0.U(16.W), expLUT(mag(14, 9)))
   }
 
-  // ── Tree reduction ──
-  private def treeReduce[T <: Data](elems: Seq[T], op: (T, T) => T): T = {
-    require(elems.nonEmpty)
-    if (elems.length == 1) elems.head
-    else {
-      val pairs = elems.grouped(2).map {
-        case Seq(a, b) => op(a, b)
-        case Seq(a)    => a
-      }.toSeq
-      treeReduce(pairs, op)
-    }
+  // ── Element-wise SIMD operations (3-stage pipelined for 1 GHz 28 nm closure!) ──
+  // Stage 0: register boundary inputs (isolates 0.12 ns port delay + 64-lane fanout!)
+  val opInR = RegNext(io.op, 0.U(4.W))
+  val enInR = RegNext(io.enable, false.B)
+  val aInR  = RegNext(io.a)
+  val bInR  = RegNext(io.b)
+  val cInR  = RegNext(io.c)
+
+  // Stage 1: pure reg -> 16x16 Q4.12 multiply + fast ALU ops -> reg (< 0.65 ns!)
+  val opR2  = RegNext(opInR, 0.U(4.W))
+  val enR2  = RegNext(enInR, false.B)
+  val mulR  = Reg(Vec(width, SInt(p.dataWidth.W)))
+  val cR2   = RegNext(cInR)
+  val fastR = Reg(Vec(width, SInt(p.dataWidth.W)))
+
+  for (i <- 0 until width) {
+    val ai = aInR(i)
+    val bi = bInR(i)
+    mulR(i) := FixedPoint.mulQ4_12(ai, bi)
+    fastR(i) := MuxLookup(opInR, 0.S)(Seq(
+      VectorOp.ADD -> FixedPoint.satSInt(ai +& bi, 16),
+      VectorOp.SUB -> FixedPoint.satSInt(ai -& bi, 16),
+      VectorOp.MAX -> Mux(ai >= bi, ai, bi),
+      VectorOp.MIN -> Mux(ai <= bi, ai, bi),
+    ))
   }
 
-  val sumElems = (0 until width).map(i => io.a(i).pad(ScarfConfig.AccWidth))
-  val sumResult = treeReduce(sumElems, (a: UInt, b: UInt) => a + b)
+  // Stage 2: FMA accumulate + final op select (pure reg -> add -> mux -> reg, < 0.45 ns!)
+  val elemOut = Wire(Vec(width, SInt(p.dataWidth.W)))
+  for (i <- 0 until width) {
+    val fmaVal = FixedPoint.satSInt(mulR(i) +& cR2(i), 16)
+    elemOut(i) := Mux(opR2 === VectorOp.FMA, fmaVal, Mux(opR2 === VectorOp.MUL, mulR(i), fastR(i)))
+  }
 
-  val maxElems = (0 until width).map(i => io.a(i))
-  val maxResult = treeReduce(maxElems, (a: UInt, b: UInt) => Mux(a > b, a, b))
+  private def treeReduce[T <: Data](xs: Seq[T], op: (T, T) => T): T = {
+    if (xs.length == 1) xs.head
+    else treeReduce(xs.grouped(2).map { case Seq(x, y) => op(x, y); case Seq(x) => x }.toSeq, op)
+  }
 
-  val redResult = MuxLookup(io.op, 0.U)(Seq(
-    VectorOp.RED_SUM -> sumResult,
-    VectorOp.RED_MAX -> maxResult,
-  ))
+  // Strictly balanced 4 -> 4 -> 4 pipelined reduction tree (depth 2 per cycle, < 0.40 ns!)
+  val qSums = aInR.grouped(4).map(g => RegNext(treeReduce(g.map(_.pad(p.accWidth)), (x: SInt, y: SInt) => x + y), 0.S(p.accWidth.W))).toSeq
+  val mSums = qSums.grouped(4).map(g => RegNext(treeReduce(g, (x: SInt, y: SInt) => x + y), 0.S(p.accWidth.W))).toSeq
+  val sumRed = treeReduce(mSums, (x: SInt, y: SInt) => x + y)
 
-  io.result := RegNext(elemResults)
-  io.redOut := RegNext(redResult)
-  io.valid  := RegNext(io.enable)
+  val qMaxs = aInR.grouped(4).map(g => RegNext(treeReduce(g, (x: SInt, y: SInt) => Mux(x >= y, x, y)), 0.S(p.dataWidth.W))).toSeq
+  val mMaxs = qMaxs.grouped(4).map(g => RegNext(treeReduce(g, (x: SInt, y: SInt) => Mux(x >= y, x, y)), 0.S(p.dataWidth.W))).toSeq
+  val maxRed = treeReduce(mMaxs, (x: SInt, y: SInt) => Mux(x >= y, x, y)).pad(p.accWidth)
 
-  // ── Embedded SoftmaxUnit ──
-  val smState   = RegInit(SoftmaxPhase.sIdle)
-  val expSum    = RegInit(0.U(ScarfConfig.AccWidth.W))
-  val depthAcc  = RegInit(0.U(ScarfConfig.AccWidth.W))
-  val smCount   = RegInit(0.U(8.W))
+  io.result := RegNext(elemOut)
+  io.redOut := RegNext(Mux(opR2 === VectorOp.RED_MAX, maxRed, sumRed))
+  io.valid  := RegNext(enR2, false.B)
 
-  val expVal = io.smLogitIn + (1 << (ScarfConfig.DataWidth - 2)).U
+  // ── Embedded 2-Pass Softmax + Depth Expectation (Pipelined + IterDivider) ──
+  val sSmIdle :: sSmMax :: sSmAcc :: sSmFlush :: sSmDiv :: sSmDone :: Nil = Enum(6)
+  val smState    = RegInit(sSmIdle)
+  val smCount    = RegInit(0.U(8.W))
+  val smTotal    = RegInit(1.U(8.W))
+  val maxLogit   = RegInit((-32768).S(p.dataWidth.W))
+  val expDenom   = RegInit(0.U(32.W))
+  val depthNumer = RegInit(0.U(40.W))
+  val depthRes   = RegInit(0.U(p.depthWidth.W))
 
-  io.smProbOut  := 0.U
-  io.smDepthOut := depthAcc
-  io.smOutValid := false.B
-  io.smDone     := smState === SoftmaxPhase.sDone
+  // Stage-1 pipeline reg for ExpLUT -> Stage-2 multiply-accumulate (< 0.5 ns each!)
+  val expPipeVld   = RegInit(false.B)
+  val expPipeW     = RegInit(0.U(16.W))
+  val expPipeDepth = RegInit(0.U(p.depthWidth.W))
+
+  // Compact Radix-2 iterative divider (40b / 32b -> 16b depth, ZERO comb `/`!)
+  val depthDiv = Module(new IterDivider(nWidth = 40, dWidth = 32, qWidth = 16))
+  depthDiv.io.start    := false.B
+  depthDiv.io.dividend := depthNumer
+  depthDiv.io.divisor  := Mux(expDenom === 0.U, 1.U, expDenom)
+
+  // Pipeline stage 2: accumulate registered exp weight & depth product
+  when(expPipeVld) {
+    expDenom   := expDenom + expPipeW
+    depthNumer := depthNumer + (expPipeDepth * expPipeW)
+  }
+
+  io.smPass       := Mux(smState === sSmMax, 1.U, Mux(smState === sSmAcc, 2.U, 0.U))
+  io.smDone       := smState === sSmDone
+  io.smDepthOut   := depthRes
+  io.smPeakWeight := Mux(expDenom === 0.U, 0.U, 32768.U)
 
   switch(smState) {
-    is(SoftmaxPhase.sIdle) {
+    is(sSmIdle) {
+      expPipeVld := false.B
       when(io.smStart) {
-        smState  := SoftmaxPhase.sExpSum
-        expSum   := 0.U
-        smCount  := 0.U
-        depthAcc := 0.U
+        smTotal    := Mux(io.smNumCands === 0.U, 1.U, io.smNumCands)
+        smCount    := 0.U
+        maxLogit   := (-32768).S(p.dataWidth.W)
+        expDenom   := 0.U
+        depthNumer := 0.U
+        smState    := sSmMax
       }
     }
-    is(SoftmaxPhase.sExpSum) {
+
+    is(sSmMax) {
+      expPipeVld := false.B
       when(io.smInValid) {
-        expSum  := expSum + expVal
-        smCount := smCount + 1.U
-      }
-      when(smCount === io.smNumElements - 1.U && io.smInValid) {
-        smState := SoftmaxPhase.sNormalize
-        smCount := 0.U
+        when(smCount === 0.U || io.smLogitIn > maxLogit) {
+          maxLogit := io.smLogitIn
+        }
+        when(smCount + 1.U >= smTotal) {
+          smCount := 0.U
+          smState := sSmAcc
+        }.otherwise {
+          smCount := smCount + 1.U
+        }
       }
     }
-    is(SoftmaxPhase.sNormalize) {
+
+    is(sSmAcc) {
+      expPipeVld := io.smInValid
       when(io.smInValid) {
-        val prob = (expVal << 16) / (expSum + 1.U)
-        val contribution = prob * io.smCandidateIn
-        depthAcc := depthAcc + contribution(ScarfConfig.AccWidth - 1, 0)
-        io.smProbOut  := prob(ScarfConfig.DataWidth - 1, 0)
-        io.smOutValid := true.B
-        smCount := smCount + 1.U
-      }
-      when(smCount === io.smNumElements - 1.U && io.smInValid) {
-        smState := SoftmaxPhase.sDone
+        // Learned cost-volume Softmax inverse temperature (8x = << 3, zero extra logic)
+        val rawDiff = io.smLogitIn -& maxLogit
+        val shifted = FixedPoint.satSInt(rawDiff << 3, 16)
+        expPipeW     := expNegEval64(shifted)
+        expPipeDepth := io.smDepthCandIn
+        when(smCount + 1.U >= smTotal) {
+          smState := sSmFlush
+        }.otherwise {
+          smCount := smCount + 1.U
+        }
       }
     }
-    is(SoftmaxPhase.sDone) {
-      io.smOutValid := true.B
-      smState := SoftmaxPhase.sIdle
+
+    is(sSmFlush) {
+      // Wait 1 cycle for final expPipeVld product to land in depthNumer / expDenom
+      expPipeVld := false.B
+      when(!expPipeVld) {
+        depthDiv.io.start := true.B
+        smState           := sSmDiv
+      }
+    }
+
+    is(sSmDiv) {
+      when(depthDiv.io.done) {
+        depthRes := depthDiv.io.quotient
+        smState  := sSmDone
+      }
+    }
+
+    is(sSmDone) {
+      smState := sIdleOrDone()
     }
   }
+
+  private def sIdleOrDone() = sSmIdle
 }

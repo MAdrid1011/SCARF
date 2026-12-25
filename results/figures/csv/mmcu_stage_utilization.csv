@@ -1,0 +1,28 @@
+group,label,major_group,minor_group,MMCU Utilization (%)
+Re10K-Tran,Stage 1 (Conv/ViT),Re10K,Tran,100.0
+Re10K-Tran,Stage 2 (Cost Vol.),Re10K,Tran,95.6
+Re10K-Tran,Stage 3 (Head/Adapt),Re10K,Tran,99.8
+Re10K-MVS,Stage 1 (Conv/ViT),Re10K,MVS,100.0
+Re10K-MVS,Stage 2 (Cost Vol.),Re10K,MVS,94.2
+Re10K-MVS,Stage 3 (Head/Adapt),Re10K,MVS,99.8
+Re10K-Depth,Stage 1 (Conv/ViT),Re10K,Depth,100.0
+Re10K-Depth,Stage 2 (Cost Vol.),Re10K,Depth,98.0
+Re10K-Depth,Stage 3 (Head/Adapt),Re10K,Depth,99.9
+ACID-Tran,Stage 1 (Conv/ViT),ACID,Tran,100.0
+ACID-Tran,Stage 2 (Cost Vol.),ACID,Tran,95.5
+ACID-Tran,Stage 3 (Head/Adapt),ACID,Tran,99.8
+ACID-MVS,Stage 1 (Conv/ViT),ACID,MVS,100.0
+ACID-MVS,Stage 2 (Cost Vol.),ACID,MVS,93.7
+ACID-MVS,Stage 3 (Head/Adapt),ACID,MVS,99.8
+ACID-Depth,Stage 1 (Conv/ViT),ACID,Depth,100.0
+ACID-Depth,Stage 2 (Cost Vol.),ACID,Depth,98.0
+ACID-Depth,Stage 3 (Head/Adapt),ACID,Depth,99.9
+DL3DV-Tran,Stage 1 (Conv/ViT),DL3DV,Tran,100.0
+DL3DV-Tran,Stage 2 (Cost Vol.),DL3DV,Tran,95.8
+DL3DV-Tran,Stage 3 (Head/Adapt),DL3DV,Tran,99.8
+DL3DV-MVS,Stage 1 (Conv/ViT),DL3DV,MVS,100.0
+DL3DV-MVS,Stage 2 (Cost Vol.),DL3DV,MVS,93.9
+DL3DV-MVS,Stage 3 (Head/Adapt),DL3DV,MVS,99.8
+DL3DV-Depth,Stage 1 (Conv/ViT),DL3DV,Depth,100.0
+DL3DV-Depth,Stage 2 (Cost Vol.),DL3DV,Depth,98.1
+DL3DV-Depth,Stage 3 (Head/Adapt),DL3DV,Depth,99.9

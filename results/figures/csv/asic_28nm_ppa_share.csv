@@ -1,0 +1,11 @@
+group,bar,segment,Share of Synthesized Core (%)
+Core Area,TSMC 28nm,MMCU,24.5
+Core Power,TSMC 28nm,MMCU,31.2
+Core Area,TSMC 28nm,SRAM SPM,9.8
+Core Power,TSMC 28nm,SRAM SPM,5.7
+Core Area,TSMC 28nm,GGU,60.5
+Core Power,TSMC 28nm,GGU,55.9
+Core Area,TSMC 28nm,Tile FSDR,3.5
+Core Power,TSMC 28nm,Tile FSDR,3.3
+Core Area,TSMC 28nm,MVU Ctrl,1.8
+Core Power,TSMC 28nm,MVU Ctrl,3.8

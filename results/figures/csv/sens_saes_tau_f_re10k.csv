@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),Gaussians Saved (%)
+__xlabel__,Feature Variance Threshold (tau_f),,
+__caption__,,(a) Re10K,
+__ymode__,,variation,variation
+,0.10,41.98,29.2
+,0.20,41.98,29.2
+,0.30,42.66,31.6
+,0.40,43.31,32.8
+,0.50,46.12,42.5

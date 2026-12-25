@@ -1,8 +1,0 @@
-{
-  "schema_version": "1.0",
-  "release_version": "v1.0.4",
-  "release_scope": "artifact-available-source-only",
-  "zenodo_doi": "10.5281/zenodo.22434931",
-  "zenodo_record": "https://zenodo.org/records/22434931",
-  "github_release": "https://github.com/MAdrid1011/SCARF/releases/tag/v1.0.4"
-}

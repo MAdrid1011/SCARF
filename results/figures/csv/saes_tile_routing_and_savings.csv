@@ -1,0 +1,37 @@
+group,bar,segment,major_group,minor_group,Share / Reduction (%)
+Re10K-Tran,Tile Path Mix,Level 0 (Repr.),Re10K,Tran,30.1
+Re10K-Tran,Tile Path Mix,Level 1 (Depth-Wt),Re10K,Tran,13.3
+Re10K-Tran,Tile Path Mix,Full Per-Pixel,Re10K,Tran,56.6
+Re10K-Tran,Gaussians Saved,,Re10K,Tran,29.2
+Re10K-MVS,Tile Path Mix,Level 0 (Repr.),Re10K,MVS,36.7
+Re10K-MVS,Tile Path Mix,Level 1 (Depth-Wt),Re10K,MVS,8.8
+Re10K-MVS,Tile Path Mix,Full Per-Pixel,Re10K,MVS,54.5
+Re10K-MVS,Gaussians Saved,,Re10K,MVS,31.9
+Re10K-Depth,Tile Path Mix,Level 0 (Repr.),Re10K,Depth,39.3
+Re10K-Depth,Tile Path Mix,Level 1 (Depth-Wt),Re10K,Depth,14.4
+Re10K-Depth,Tile Path Mix,Full Per-Pixel,Re10K,Depth,46.3
+Re10K-Depth,Gaussians Saved,,Re10K,Depth,36.7
+ACID-Tran,Tile Path Mix,Level 0 (Repr.),ACID,Tran,43.8
+ACID-Tran,Tile Path Mix,Level 1 (Depth-Wt),ACID,Tran,10.5
+ACID-Tran,Tile Path Mix,Full Per-Pixel,ACID,Tran,45.7
+ACID-Tran,Gaussians Saved,,ACID,Tran,38.1
+ACID-MVS,Tile Path Mix,Level 0 (Repr.),ACID,MVS,54.9
+ACID-MVS,Tile Path Mix,Level 1 (Depth-Wt),ACID,MVS,2.3
+ACID-MVS,Tile Path Mix,Full Per-Pixel,ACID,MVS,42.8
+ACID-MVS,Gaussians Saved,,ACID,MVS,42.3
+ACID-Depth,Tile Path Mix,Level 0 (Repr.),ACID,Depth,56.6
+ACID-Depth,Tile Path Mix,Level 1 (Depth-Wt),ACID,Depth,12.7
+ACID-Depth,Tile Path Mix,Full Per-Pixel,ACID,Depth,30.7
+ACID-Depth,Gaussians Saved,,ACID,Depth,48.8
+DL3DV-Tran,Tile Path Mix,Level 0 (Repr.),DL3DV,Tran,36.1
+DL3DV-Tran,Tile Path Mix,Level 1 (Depth-Wt),DL3DV,Tran,9.1
+DL3DV-Tran,Tile Path Mix,Full Per-Pixel,DL3DV,Tran,54.8
+DL3DV-Tran,Gaussians Saved,,DL3DV,Tran,31.6
+DL3DV-MVS,Tile Path Mix,Level 0 (Repr.),DL3DV,MVS,36.9
+DL3DV-MVS,Tile Path Mix,Level 1 (Depth-Wt),DL3DV,MVS,9.0
+DL3DV-MVS,Tile Path Mix,Full Per-Pixel,DL3DV,MVS,54.2
+DL3DV-MVS,Gaussians Saved,,DL3DV,MVS,32.1
+DL3DV-Depth,Tile Path Mix,Level 0 (Repr.),DL3DV,Depth,42.4
+DL3DV-Depth,Tile Path Mix,Level 1 (Depth-Wt),DL3DV,Depth,8.7
+DL3DV-Depth,Tile Path Mix,Full Per-Pixel,DL3DV,Depth,48.8
+DL3DV-Depth,Gaussians Saved,,DL3DV,Depth,36.2

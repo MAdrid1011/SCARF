@@ -2,136 +2,101 @@ package scarf.compute
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.{ScarfParams, FixedPoint}
 
 /**
- * BilinearUnit — Parallel Bilinear Interpolation Sampler.
- *
- * Corresponds to: encoder/bilinear_unit.py
- *
- * Architecture:
- *   - 32 parallel samplers, each handling one channel
- *   - 3-stage pipeline: address generation → SRAM read (4-tap) → interpolation
- *   - Fixed-point coordinate arithmetic (8-bit fractional)
- *   - Used exclusively in S2 Cost Volume construction
- *
- * For 128-channel features: 128/32 = 4 cycles per output pixel.
- */
-
-/** Single bilinear sampler — computes one channel's interpolated value. */
-class BilinearSampler extends Module {
+  * Single signed Q4.12 bilinear interpolation lane (3-stage pipelined).
+  *
+  * Stage 1: Coordinate split (integer x0, y0 + Q0.8 fractional weights wx0, wx1, wy0, wy1)
+  * Stage 2: 4-tap signed register capture
+  * Stage 3: Exact signed bilinear FMA:
+  *          top    = (wx0 * t00 + wx1 * t01) >> 8
+  *          bottom = (wx0 * t10 + wx1 * t11) >> 8
+  *          out    = (wy0 * top + wy1 * bottom) >> 8
+  */
+class BilinearSampler(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
-    // Coordinate input (fixed-point: integer + 8-bit fraction)
-    val coordX   = Input(SInt(16.W))  // Source x coordinate
-    val coordY   = Input(SInt(16.W))  // Source y coordinate
-    val inH      = Input(UInt(10.W))  // Source height
-    val inW      = Input(UInt(10.W))  // Source width
-
-    // 4-tap values (read from feature SRAM)
-    val tap00    = Input(UInt(ScarfConfig.DataWidth.W))  // top-left
-    val tap01    = Input(UInt(ScarfConfig.DataWidth.W))  // top-right
-    val tap10    = Input(UInt(ScarfConfig.DataWidth.W))  // bottom-left
-    val tap11    = Input(UInt(ScarfConfig.DataWidth.W))  // bottom-right
-
-    // Interpolated output
-    val result   = Output(UInt(ScarfConfig.DataWidth.W))
-    val valid    = Output(Bool())
-
-    val enable   = Input(Bool())
+    val enable = Input(Bool())
+    val coordX = Input(SInt(16.W)) // Q8.8 signed coordinate
+    val coordY = Input(SInt(16.W))
+    val tap00  = Input(SInt(p.dataWidth.W)) // Q4.12
+    val tap01  = Input(SInt(p.dataWidth.W))
+    val tap10  = Input(SInt(p.dataWidth.W))
+    val tap11  = Input(SInt(p.dataWidth.W))
+    val valid  = Output(Bool())
+    val result = Output(SInt(p.dataWidth.W)) // Q4.12
   })
 
-  // Pipeline stage 1: Compute integer coordinates and fractional weights
-  val fracBits = ScarfConfig.CoordFracBits
-  val fracMask = ((1 << fracBits) - 1).U(fracBits.W)
+  private val fracBits = p.coordFracBits
+  private val oneFrac  = (1 << fracBits).U((fracBits + 1).W)
 
-  val x0 = (io.coordX >> fracBits).asUInt  // Floor(x)
-  val y0 = (io.coordY >> fracBits).asUInt  // Floor(y)
-  val fx = io.coordX(fracBits - 1, 0).asUInt  // Fractional x (0..255)
-  val fy = io.coordY(fracBits - 1, 0).asUInt  // Fractional y (0..255)
+  // Stage 1: fractional weight extraction
+  val fx  = io.coordX(fracBits - 1, 0)
+  val fy  = io.coordY(fracBits - 1, 0)
+  val wx1 = fx.zext                                // [0..255]
+  val wx0 = (oneFrac - fx).zext                    // [1..256]
+  val wy1 = fy.zext
+  val wy0 = (oneFrac - fy).zext
 
-  // Weights: w = frac/256, (1-w) = (256-frac)/256
-  val wx1 = fx                               // Weight for right
-  val wx0 = ((1 << fracBits).U - fx)         // Weight for left
-  val wy1 = fy                               // Weight for bottom
-  val wy0 = ((1 << fracBits).U - fy)         // Weight for top
+  // Stage 2: register taps and weights
+  val t00Reg = RegNext(io.tap00, 0.S)
+  val t01Reg = RegNext(io.tap01, 0.S)
+  val t10Reg = RegNext(io.tap10, 0.S)
+  val t11Reg = RegNext(io.tap11, 0.S)
+  val wx0Reg = RegNext(wx0, 0.S)
+  val wx1Reg = RegNext(wx1, 0.S)
+  val wy0Reg = RegNext(wy0, 0.S)
+  val wy1Reg = RegNext(wy1, 0.S)
+  val v1     = RegNext(io.enable, false.B)
 
-  // Pipeline stage 2: registered tap values (from SRAM)
-  val tapReg00 = RegNext(io.tap00)
-  val tapReg01 = RegNext(io.tap01)
-  val tapReg10 = RegNext(io.tap10)
-  val tapReg11 = RegNext(io.tap11)
-  val wx0Reg = RegNext(wx0)
-  val wx1Reg = RegNext(wx1)
-  val wy0Reg = RegNext(wy0)
-  val wy1Reg = RegNext(wy1)
-  val validP1 = RegNext(io.enable)
+  // Stage 3: horizontal interpolation + vertical interpolation (signed exact)
+  val topSum    = (wx0Reg * t00Reg +& wx1Reg * t01Reg + (1 << (fracBits - 1)).S) >> fracBits
+  val botSum    = (wx0Reg * t10Reg +& wx1Reg * t11Reg + (1 << (fracBits - 1)).S) >> fracBits
+  val topReg    = RegNext(FixedPoint.satSInt(topSum, 16), 0.S)
+  val botReg    = RegNext(FixedPoint.satSInt(botSum, 16), 0.S)
+  val wy0Reg2   = RegNext(wy0Reg, 0.S)
+  val wy1Reg2   = RegNext(wy1Reg, 0.S)
+  val v2        = RegNext(v1, false.B)
 
-  // Pipeline stage 3: Bilinear interpolation
-  // result = wy0*(wx0*tap00 + wx1*tap01) + wy1*(wx0*tap10 + wx1*tap11)
-  // All arithmetic in extended precision, then truncate
-  val top    = wx0Reg * tapReg00 + wx1Reg * tapReg01
-  val bottom = wx0Reg * tapReg10 + wx1Reg * tapReg11
-  val interp = wy0Reg * top(ScarfConfig.DataWidth + fracBits - 1, fracBits) +
-               wy1Reg * bottom(ScarfConfig.DataWidth + fracBits - 1, fracBits)
+  val interp    = (wy0Reg2 * topReg +& wy1Reg2 * botReg + (1 << (fracBits - 1)).S) >> fracBits
+  val resultReg = RegNext(FixedPoint.satSInt(interp, 16), 0.S)
+  val v3        = RegNext(v2, false.B)
 
-  val resultReg = RegNext(interp(ScarfConfig.DataWidth + fracBits - 1, fracBits))
-  val validP2   = RegNext(validP1)
-
-  io.result := resultReg(ScarfConfig.DataWidth - 1, 0)
-  io.valid  := validP2
+  io.result := resultReg
+  io.valid  := v3
 }
 
 /**
- * BilinearUnit: 32 parallel samplers with shared control.
- *
- * Processes `BilinearChannels` channels simultaneously.
- * For a 128-channel feature map, requires 4 cycles per output pixel.
- */
-class BilinearUnit(
-  val numSamplers: Int = ScarfConfig.BilinearChannels,
-) extends Module {
+  * BilinearUnit — 32-channel parallel pipelined cross-view bilinear sampler.
+  *
+  * For a C-channel feature vector, processes ceil(C / 32) stripes per candidate
+  * (e.g., 128 channels = 4 cycles/candidate, fully pipelined across candidates).
+  */
+class BilinearUnit(p: ScarfParams) extends Module {
+  val numCh = p.bilinearChannels
+
   val io = IO(new Bundle {
-    val done     = Output(Bool())
-    val busy     = Output(Bool())
-
-    // Sampling coordinates
-    val coordX   = Input(SInt(16.W))
-    val coordY   = Input(SInt(16.W))
-    val inH      = Input(UInt(10.W))
-    val inW      = Input(UInt(10.W))
-
-    // 4-tap data for all parallel channels
-    val taps00   = Input(Vec(numSamplers, UInt(ScarfConfig.DataWidth.W)))
-    val taps01   = Input(Vec(numSamplers, UInt(ScarfConfig.DataWidth.W)))
-    val taps10   = Input(Vec(numSamplers, UInt(ScarfConfig.DataWidth.W)))
-    val taps11   = Input(Vec(numSamplers, UInt(ScarfConfig.DataWidth.W)))
-
-    // Results
-    val results  = Output(Vec(numSamplers, UInt(ScarfConfig.DataWidth.W)))
-    val valid    = Output(Bool())
-
-    val enable   = Input(Bool())
+    val enable  = Input(Bool())
+    val coordX  = Input(SInt(16.W))
+    val coordY  = Input(SInt(16.W))
+    val taps00  = Input(Vec(numCh, SInt(p.dataWidth.W)))
+    val taps01  = Input(Vec(numCh, SInt(p.dataWidth.W)))
+    val taps10  = Input(Vec(numCh, SInt(p.dataWidth.W)))
+    val taps11  = Input(Vec(numCh, SInt(p.dataWidth.W)))
+    val valid   = Output(Bool())
+    val results = Output(Vec(numCh, SInt(p.dataWidth.W)))
   })
 
-  val samplers = Seq.fill(numSamplers)(Module(new BilinearSampler))
-  val anyValid = Wire(Bool())
-
-  for (i <- 0 until numSamplers) {
+  val samplers = Seq.fill(numCh)(Module(new BilinearSampler(p)))
+  for (i <- 0 until numCh) {
+    samplers(i).io.enable := io.enable
     samplers(i).io.coordX := io.coordX
     samplers(i).io.coordY := io.coordY
-    samplers(i).io.inH    := io.inH
-    samplers(i).io.inW    := io.inW
     samplers(i).io.tap00  := io.taps00(i)
     samplers(i).io.tap01  := io.taps01(i)
     samplers(i).io.tap10  := io.taps10(i)
     samplers(i).io.tap11  := io.taps11(i)
-    samplers(i).io.enable := io.enable
-
-    io.results(i) := samplers(i).io.result
+    io.results(i)         := samplers(i).io.result
   }
-
-  anyValid := samplers.head.io.valid
-  io.valid := anyValid
-  io.done  := RegNext(!io.enable && anyValid)
-  io.busy  := io.enable || anyValid
+  io.valid := samplers.head.io.valid
 }

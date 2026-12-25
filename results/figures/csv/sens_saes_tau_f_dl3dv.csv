@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),Gaussians Saved (%)
+__xlabel__,Feature Variance Threshold (tau_f),,
+__caption__,,(c) DL3DV,
+__ymode__,,variation,variation
+,0.10,26.87,31.2
+,0.20,26.99,31.6
+,0.30,27.03,32.2
+,0.40,27.37,34.4
+,0.50,27.88,36.3

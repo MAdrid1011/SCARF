@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),FSDR Guided (%)
+__xlabel__,FSDR CAM Entries (N),,
+__caption__,,(a) Re10K,
+__ymode__,,variation,variation
+,8,40.84,82.5
+,16,41.98,89.6
+,32,41.98,88.9
+,64,42.15,90.6
+,128,42.21,90.8

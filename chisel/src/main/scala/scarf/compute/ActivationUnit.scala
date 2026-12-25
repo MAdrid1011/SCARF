@@ -2,65 +2,69 @@ package scarf.compute
 
 import chisel3._
 import chisel3.util._
-import scarf.ScarfConfig
+import scarf.{ScarfParams, ActType, MathLUTs}
 
 /**
- * ActivationUnit — LUT-based Activation Functions.
- *
- * Corresponds to: encoder/activation_unit.py
- *
- * Architecture:
- *   - 256-entry LUT covering input range [-4.0, 4.0]
- *   - Linear interpolation between LUT entries for precision
- *   - ReLU implemented as combinational logic (zero-cycle)
- *   - Supports: ReLU, GELU, SiLU, Sigmoid, Softplus
- *   - LUT contents loaded from ROM at synthesis time
- */
-object ActivationType {
-  val RELU: UInt     = 0.U(3.W)
-  val GELU: UInt     = 1.U(3.W)
-  val SILU: UInt     = 2.U(3.W)
-  val SIGMOID: UInt  = 3.U(3.W)
-  val SOFTPLUS: UInt = 4.U(3.W)
-}
-
-class ActivationUnit(val lutSize: Int = ScarfConfig.ActivationLUTSize) extends Module {
+  * ActivationLane — Single deduplicated Q4.12 activation lane (ReLU/GELU/SiLU/Sigmoid).
+  * Deduplicated cleanly by CIRCT firtool for compact Verilog and 28 nm DC synthesis.
+  */
+class ActivationLane(p: ScarfParams) extends Module {
   val io = IO(new Bundle {
-    val dataIn   = Input(UInt(ScarfConfig.DataWidth.W))
-    val dataOut  = Output(UInt(ScarfConfig.DataWidth.W))
-    val actType  = Input(UInt(3.W))
-    val enable   = Input(Bool())
-    val valid    = Output(Bool())
+    val actType = Input(ActType())
+    val in      = Input(SInt(p.dataWidth.W))
+    val out     = Output(SInt(p.dataWidth.W))
   })
 
-  // LUT ROM for each activation function (initialized at synthesis)
-  // In real implementation, these would be pre-computed FP16 values
-  val geluLUT    = VecInit(Seq.fill(lutSize)(0.U(ScarfConfig.DataWidth.W)))
-  val siluLUT    = VecInit(Seq.fill(lutSize)(0.U(ScarfConfig.DataWidth.W)))
-  val sigmoidLUT = VecInit(Seq.fill(lutSize)(0.U(ScarfConfig.DataWidth.W)))
+  val geluLUT = MathLUTs.geluTable(p.lutSize)
+  val siluLUT = MathLUTs.siluTable(p.lutSize)
+  val sigLUT  = MathLUTs.sigmoidTable(p.lutSize)
 
-  // Map input FP16 to LUT index: [-4.0, 4.0] → [0, 255]
-  // index = (input + 4.0) * 256 / 8.0 = (input + 4.0) * 32
-  // For structural correctness, use the raw bits as index
-  val lutIndex = io.dataIn(ScarfConfig.DataWidth - 2, ScarfConfig.DataWidth - 9)  // 8 bits
+  val x = io.in
+  val lo = (-16384).S(17.W)
+  val hi = 16383.S(17.W)
+  val xExt = x.pad(17)
+  val clamped = Mux(xExt < lo, lo, Mux(xExt > hi, hi, xExt))
+  val i4 = (clamped + 16384.S(17.W)).asUInt(14, 7)
+  val i8 = (xExt + 32768.S(17.W)).asUInt(15, 8)
 
-  // ReLU: pure combinational — if MSB (sign bit) is set, output 0
-  val reluOut = Mux(io.dataIn(ScarfConfig.DataWidth - 1), 0.U, io.dataIn)
+  val reluVal = Mux(x < 0.S, 0.S, x)
+  val geluVal = Mux(x >= 16384.S, x, Mux(x <= (-16384).S, 0.S, geluLUT(i4)))
+  val siluVal = Mux(x >= 16384.S, x, Mux(x <= (-16384).S, 0.S, siluLUT(i4)))
+  val sigVal  = (sigLUT(i8) >> 3).zext.asSInt
 
-  // LUT-based outputs (1-cycle latency from ROM read)
-  val lutOut = Wire(UInt(ScarfConfig.DataWidth.W))
-  lutOut := MuxLookup(io.actType, reluOut)(Seq(
-    ActivationType.RELU     -> reluOut,
-    ActivationType.GELU     -> geluLUT(lutIndex),
-    ActivationType.SILU     -> siluLUT(lutIndex),
-    ActivationType.SIGMOID  -> sigmoidLUT(lutIndex),
-    ActivationType.SOFTPLUS -> geluLUT(lutIndex),  // Placeholder: use GELU LUT
+  io.out := MuxLookup(io.actType.asUInt, x)(Seq(
+    ActType.aNone.asUInt    -> x,
+    ActType.aReLU.asUInt    -> reluVal,
+    ActType.aGELU.asUInt    -> geluVal,
+    ActType.aSiLU.asUInt    -> siluVal,
+    ActType.aSigmoid.asUInt -> sigVal,
   ))
+}
 
-  val outReg   = RegNext(lutOut)
-  val validReg = RegNext(io.enable)
+/**
+  * ActivationUnit — Parallel element-wise non-linear activation pipeline.
+  */
+class ActivationUnit(p: ScarfParams, val lanes: Int = 16) extends Module {
+  val io = IO(new Bundle {
+    val inValid  = Input(Bool())
+    val actType  = Input(ActType())
+    val dataIn   = Input(Vec(lanes, SInt(p.dataWidth.W)))
+    val outValid = Output(Bool())
+    val dataOut  = Output(Vec(lanes, SInt(p.dataWidth.W)))
+  })
 
-  // ReLU is combinational (0-cycle), others have 1-cycle LUT latency
-  io.dataOut := Mux(io.actType === ActivationType.RELU, reluOut, outReg)
-  io.valid   := Mux(io.actType === ActivationType.RELU, io.enable, validReg)
+  val units    = Seq.fill(lanes)(Module(new ActivationLane(p)))
+  val outReg   = Reg(Vec(lanes, SInt(p.dataWidth.W)))
+  val validReg = RegNext(io.inValid, false.B)
+
+  for (i <- 0 until lanes) {
+    units(i).io.actType := io.actType
+    units(i).io.in      := io.dataIn(i)
+    when(io.inValid) {
+      outReg(i) := units(i).io.out
+    }
+  }
+
+  io.outValid := validReg
+  io.dataOut  := outReg
 }

@@ -1,40 +1,82 @@
 package scarf
 
-import chisel3._
 import circt.stage.ChiselStage
 
 /**
- * VerilogEmitter — Generate per-module Verilog files.
- *
- * Generates SystemVerilog for each SCARF module into the `generated/` directory.
- * Each module produces a separate .sv file for synthesis tool compatibility.
- *
- * Usage: sbt "runMain scarf.VerilogEmitter"
- */
+  * VerilogEmitter — Emits synthesizable SystemVerilog for ScarfTop (or ScarfFpgaTop).
+  *
+  * Usage:
+  *   sbt "runMain scarf.VerilogEmitter"                                 # Single-file ScarfTop.sv -> generated/
+  *   sbt "runMain scarf.VerilogEmitter --split --out generated_split"   # Per-module SV files for DC / Vivado
+  *   sbt "runMain scarf.VerilogEmitter --fsdr-cache 64 --out generated_c64"
+  *   sbt "runMain scarf.VerilogEmitter --fpga --split --out generated_fpga"
+  */
 object VerilogEmitter extends App {
-  val outputDir = "generated"
+  var outDir: String = "generated"
+  var fsdrEntries: Int = ScarfParams.default.fsdrCacheEntries
+  var peSize: Int = ScarfParams.default.peArraySize
+  var splitVerilog: Boolean = false
+  var fpgaMode: Boolean = false
 
-  println(s"Generating SCARF Verilog to $outputDir/...")
+  var i = 0
+  while (i < args.length) {
+    args(i) match {
+      case "--out" if i + 1 < args.length =>
+        outDir = args(i + 1); i += 2
+      case "--fsdr-cache" if i + 1 < args.length =>
+        fsdrEntries = args(i + 1).toInt; i += 2
+      case "--pe-size" if i + 1 < args.length =>
+        peSize = args(i + 1).toInt; i += 2
+      case "--split" =>
+        splitVerilog = true; i += 1
+      case "--fpga" =>
+        fpgaMode = true; i += 1
+      case _ =>
+        i += 1
+    }
+  }
 
-  // Generate top-level (includes all sub-modules)
-  // --split-verilog requires -o=<dir> for firtool output directory
-  ChiselStage.emitSystemVerilogFile(
-    new ScarfTop,
-    Array("--target-dir", outputDir),
-    Array(
-      "--lowering-options=disallowLocalVariables,disallowPackedArrays",
-    ),
+  val baseParams = if (fpgaMode) {
+    // Compact Virtex UltraScale+ FPGA configuration (100 MHz, minimal LUT/DSP, pure BRAM/URAM)
+    ScarfParams.default.copy(
+      peArraySize = if (peSize == ScarfParams.default.peArraySize) 16 else peSize,
+      fsdrCacheEntries = fsdrEntries,
+      weightBufferBytes = 32 * 1024,
+      featureBufferBytes = 64 * 1024,
+      tileBufferBytes = 16 * 1024,
+    )
+  } else {
+    ScarfParams.default.copy(
+      peArraySize = peSize,
+      fsdrCacheEntries = fsdrEntries,
+    )
+  }
+
+  val firtoolOpts = Array(
+    "--lowering-options=disallowLocalVariables,disallowPackedArrays",
+    "--disable-all-randomization",
+    "--strip-debug-info",
   )
 
-  ChiselStage.emitSystemVerilogFile(
-    new ScarfTop,
-    Array("--target-dir", s"$outputDir/split"),
-    Array(
-      "--split-verilog",
-      s"-o=$outputDir/split",
-      "--lowering-options=disallowLocalVariables,disallowPackedArrays",
-    ),
-  )
+  println(s"[SCARF] Emitting ${if (fpgaMode) "FPGA" else "ASIC"} SystemVerilog " +
+    s"(PE=${baseParams.peArraySize}x${baseParams.peArraySize}, " +
+    s"FSDR_CAM=${baseParams.fsdrCacheEntries}, split=$splitVerilog) -> $outDir/")
 
-  println(s"Done. Verilog files written to $outputDir/")
+  if (splitVerilog) {
+    import chisel3.stage.ChiselGeneratorAnnotation
+    import circt.stage.FirtoolOption
+    val annos = Seq(
+      ChiselGeneratorAnnotation(() => if (fpgaMode) new ScarfFpgaTop(baseParams) else new ScarfTop(baseParams)),
+      FirtoolOption("--split-verilog"),
+      FirtoolOption(s"-o=$outDir"),
+    ) ++ firtoolOpts.map(FirtoolOption(_))
+    (new ChiselStage).execute(Array("--target", "systemverilog"), annos)
+  } else {
+    ChiselStage.emitSystemVerilogFile(
+      if (fpgaMode) new ScarfFpgaTop(baseParams) else new ScarfTop(baseParams),
+      Array("--target-dir", outDir),
+      firtoolOpts,
+    )
+  }
+  println(s"[SCARF] Done: $outDir/")
 }

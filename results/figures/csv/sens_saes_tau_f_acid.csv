@@ -1,0 +1,9 @@
+group,x,Throughput (inf/s),Gaussians Saved (%)
+__xlabel__,Feature Variance Threshold (tau_f),,
+__caption__,,(b) ACID,
+__ymode__,,variation,variation
+,0.10,44.05,38.1
+,0.20,44.05,38.1
+,0.30,44.87,42.0
+,0.40,45.25,43.1
+,0.50,54.25,63.3
