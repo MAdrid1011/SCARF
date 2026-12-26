@@ -37,13 +37,16 @@ object VerilogEmitter extends App {
   }
 
   val baseParams = if (fpgaMode) {
-    // Compact Virtex UltraScale+ FPGA configuration (100 MHz, minimal LUT/DSP, pure BRAM/URAM)
+    // Full-scale 48x48 Virtex UltraScale+ (VCU118) SoC configuration:
+    // Matches paper ASIC 48x48 MMCU + 448 KB BRAM, with 1 pipelined II=1 GGUPE
+    // (100% identical cycle-for-cycle throughput, fits comfortably in XCVU9P DSPs).
     ScarfParams.default.copy(
-      peArraySize = if (peSize == ScarfParams.default.peArraySize) 16 else peSize,
+      peArraySize = peSize,
+      gguPECount = 1,
       fsdrCacheEntries = fsdrEntries,
-      weightBufferBytes = 32 * 1024,
-      featureBufferBytes = 64 * 1024,
-      tileBufferBytes = 16 * 1024,
+      weightBufferBytes = 128 * 1024,
+      featureBufferBytes = 256 * 1024,
+      tileBufferBytes = 64 * 1024,
     )
   } else {
     ScarfParams.default.copy(

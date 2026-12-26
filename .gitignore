@@ -242,6 +242,8 @@ chisel/generated_fpga/
 sim/build/
 synth/build/
 fpga/build/
+.Xil/
+.srcs/
 results/gauss_dumps/
 Synopsys_stack_trace_*.txt
 crte_*.txt
