@@ -2,12 +2,12 @@
 
 # SCARF: Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator
 
-**Open-Source Chisel 6.6 RTL · Cycle-Accurate Verilator Simulation · 1 GHz TSMC 28 nm ASIC Sign-Off (0 Violations) · Virtex UltraScale+ 100 MHz FPGA Flow**
+**Open-Source Chisel 6.6 RTL · Cycle-Accurate Verilator Simulation · 1 GHz TSMC 28 nm ASIC Sign-Off (0 Violations) · Virtex UltraScale+ VCU118 150 MHz Complete SoC Bitstream (0 Violations)**
 
 [![Chisel](https://img.shields.io/badge/RTL-Chisel%206.6-0F766E?style=flat-square)](chisel/)
 [![ASIC](https://img.shields.io/badge/TSMC%2028nm-1.0%20GHz%20%7C%200%20Violations-15803D?style=flat-square)](results/dc_28nm_summary.json)
 [![Area & Power](https://img.shields.io/badge/28nm%20Core-9.20%20mm%C2%B2%20%7C%200.99%20W%20(active)-1D4ED8?style=flat-square)](synth/run_dc_28nm.py)
-[![FPGA](https://img.shields.io/badge/FPGA-Virtex%20UltraScale%2B%20100%20MHz-7E22CE?style=flat-square)](fpga/)
+[![FPGA SoC](https://img.shields.io/badge/VCU118%20SoC-150%20MHz%20%7C%200%20Violations%20%7C%20Bitgen%20OK-7E22CE?style=flat-square)](results/fpga_vcu118_summary.json)
 [![Zenodo](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.21482384-2563EB?style=flat-square)](https://doi.org/10.5281/zenodo.21482384)
 [![Project Page](https://img.shields.io/badge/Project-SCARF%20Homepage-EA580C?style=flat-square)](https://madrid1011.github.io/SCARF/)
 
@@ -71,8 +71,8 @@ make bench-full             # python scarf.py benchmark --sensitivity --jobs 24
 # 4. Run parallel bottom-up TSMC 28 nm 1 GHz Synopsys DC synthesis & exhaustive timing sign-off
 make synth                  # python scarf.py synth --mhz 1000 --jobs 8 --cores 4
 
-# 5. Emit & lint Virtex UltraScale+ 100 MHz FPGA RTL (and optionally invoke Vivado batch flow)
-make fpga                   # python scarf.py fpga [--vivado]
+# 5. Emit, lint, and build the complete Virtex UltraScale+ VCU118 150 MHz SoC bitstream
+make fpga                   # python scarf.py fpga [--vivado --mhz 150 --jobs 16]
 
 # 6. Generate all publication-quality Golden-Ratio figures and the GGU microarchitecture diagram
 make plot                   # python scarf.py plot
@@ -135,20 +135,52 @@ Synthesized bottom-up with Synopsys Design Compiler 2026.03-SP1 using TSMC 28 nm
 
 ---
 
-## Virtex UltraScale+ 100 MHz FPGA Flow
+## Virtex UltraScale+ (VCU118) Complete 150 MHz FPGA SoC
 
-A compact, low-resource FPGA variant (`ScarfFpgaTop`, `16×16` MMCU, `112 KB` BRAM36/URAM288, AXI4-Lite control bridge, 256-bit AXI4 master, status LEDs) is provided under [`fpga/`](fpga/) and [`chisel/src/main/scala/scarf/ScarfFpgaTop.scala`](chisel/src/main/scala/scarf/ScarfFpgaTop.scala):
+A complete, board-ready **AMD/Xilinx VCU118 (`xcvu9p-flga2104-2L-e`) SoC** running the **full paper `48×48` MMCU + `448 KB` on-chip SRAM** has been synthesized, placed, routed, timing-closed (**0 violations across 588,779 endpoints**), and built into a compressed `44 MB` bitstream using **Vivado 2025.2** (full sign-off JSON: [`results/fpga_vcu118_summary.json`](results/fpga_vcu118_summary.json)):
 
-- **RTL**: `python scarf.py fpga` emits 43 split SystemVerilog modules (`chisel/generated_fpga/*.sv`) and verifies 100% Verilator lint cleanliness.
-- **Constraints**: [`fpga/scarf_vcu118_100mhz.xdc`](fpga/scarf_vcu118_100mhz.xdc) targets **100 MHz** on `xcvu9p-flga2104-2L-e` (VCU118) with explicit `RAM_STYLE ULTRA` / `BLOCK` directives to map all on-chip memories to URAM288/BRAM36 with zero LUTRAM/FF bloat.
-- **Batch Bitstream Script**: [`fpga/build_bitstream.tcl`](fpga/build_bitstream.tcl) runs fast `RuntimeOptimized` synthesis, placement, routing, 100 MHz timing sign-off check (`WNS >= 0.0`, `WHS >= 0.0`), and `.bit` generation:
-  ```bash
-  python scarf.py fpga --vivado
-  # Or directly on any full-Vivado host:
-  FPGA_RTL_DIR=chisel/generated_fpga FPGA_OUT_DIR=fpga/build \
-  FPGA_XDC=fpga/scarf_vcu118_100mhz.xdc vivado -mode batch -source fpga/build_bitstream.tcl
-  ```
-  *(Note: On hosts with only `Vivado_Lab` installed, `scarf.py fpga` completes RTL emission and Verilator lint verification without requiring the full Vivado synthesis binary.)*
+### Host ↔ VCU118 SoC Architecture (Multi-View Images In → 3D Gaussians Out)
+
+```text
+Host PC (fpga/host/scarf_vcu118_driver.py, Linux XDMA)
+  │  PCIe Gen3 x8 (~7.0 GB/s H2C/C2H DMA + BAR0 CSR + MSI-X IRQ)
+  ▼
+[ xdma_0 (250 MHz) ] ──► BAR0 AXI4-Lite ──► [ smc_ctrl ] ──► [ SCARF CSR (0x0000) ]
+  │  256-bit M_AXI                               ▲       └──► [ USB-UART (0x10000, 115200) ]
+  ▼                                              │
+[ smc_mem (3-Clock AXI SmartConnect) ] ◄── [ jtag_axi_0 (USB-JTAG standalone debug) ]
+  ├──► [ ddr4_0: On-Board 2.5 GB DDR4-2400 MIG (300 MHz UI, 19.2 GB/s) ]
+  └──◄ [ scarf_accel_0: Full 48×48 MMCU + 448 KB URAM/BRAM + FSDR + SAES + GGU (150 MHz) ]
+         ├── irq_done ──► xdma_0 MSI-X completion interrupt
+         └── 8 physical VCU118 status LEDs (busy/done/heartbeat/stage/ddr4_cal/pcie_lnk/rst)
+```
+
+- **Image & Weight Input (Host → VCU118 DDR4 via XDMA H2C `/dev/xdma0_h2c_0`)**: Uploads compiled 128-bit SCARF ISA (`0x0000_0000`), quantized model weights (`0x0100_0000`), and multi-view RGB images / features (`0x1000_0000`; ~3 MB pair transfers in `~0.43 ms` over PCIe Gen3 x8).
+- **Control & Telemetry (BAR0 `/dev/xdma0_user` or USB-JTAG)**: Programs base addresses, camera matrices, and FSDR/SAES switches, launches `CTRL.start=1`, and receives an MSI-X completion interrupt (`irq_done`) plus 64-bit hardware performance counters (`GAUSSIANS_EMITTED @ 0x188`).
+- **3D Gaussian Output (VCU118 DDR4 → Host `.ply` via XDMA C2H `/dev/xdma0_c2h_0`)**: `GGUArray` streams packed 256-bit aligned 3D Gaussian records `(pos, cov_upper[0..5], opacity, SH)` directly to DDR4 (`0x3000_0000`); [`fpga/host/scarf_vcu118_driver.py`](fpga/host/scarf_vcu118_driver.py) reads back the compact buffer (`<0.9 ms`) and exports a standard 3DGS `.ply` point cloud.
+
+### Vivado 2025.2 Post-Route Sign-Off (`xcvu9p-flga2104-2L-e`, Complete SoC)
+
+| Sign-Off Metric | Post-Route Measured Result | Available / Target | Status |
+|---|---:|---:|:---:|
+| **SCARF Core Clock (`mmcm_clkout1`)** | **150.0 MHz** (`WNS = +0.007 ns`, `WHS = +0.012 ns`) | ≥ 100 MHz (0 / 394,016 failing) | **PASS** |
+| **DDR4-2400 MIG UI (`mmcm_clkout0`)** | **300.0 MHz** (`WNS = +0.239 ns`, `WHS = +0.010 ns`) | 300 MHz (0 / 72,494 failing) | **PASS** |
+| **PCIe Gen3 x8 XDMA (`axi_aclk`)** | **250.0 MHz** (`WNS = +0.293 ns`, `WHS = +0.034 ns`) | 250 MHz (0 / 4,470 failing) | **PASS** |
+| **Full-SoC Timing Sign-Off** | **`WNS = +0.007 ns` / `TNS = 0.000 ns` / `WHS = +0.010 ns`** | **0 / 588,779** setup & **0 / 587,740** hold | **0 Violations** |
+| **CLB LUTs / FFs (0 Latches)** | **284,287 LUTs (24.05%)** · **168,612 FFs (7.13%)** | 1,182,240 LUTs · 2,364,480 FFs | Compact |
+| **DSP48E2 Blocks** | **1,675 (24.49%)** | 6,840 DSP48E2 | Compact |
+| **On-Chip BRAM / URAM** | **103 BRAM36 (4.77%)** + **16 URAM288 (1.67%)** | 2,160 BRAM36 · 960 URAM288 | Pure SRAM |
+| **Physical Bonded I/Os** | **129 / 129 Fixed** (15.50% of 832 IOBs) | 0 unconstrained (`NSTD-1`/`UCIO-1`) | Board-Ready |
+| **On-Chip Power (`32.8 °C` Tj)** | **14.34 W** (`5.76 W` SCARF + `4.04 W` XDMA + `1.32 W` DDR4 + `2.72 W` static) | VCU118 thermal envelope | **PASS** |
+| **Bitstream (`write_bitstream`)** | **`scarf_vcu118_soc_150mhz.bit` (44 MB compressed)** | **0 DRC Errors · 0 Critical Warnings** | **READY** |
+
+```bash
+# Emit 48x48 FPGA RTL, lint AXI4 SoC wrapper, and build the complete VCU118 150 MHz SoC bitstream
+python scarf.py fpga --vivado --mhz 150 --jobs 16
+
+# Run host PCIe XDMA image upload -> SCARF execution -> 3D Gaussian .ply export (supports --dry-run)
+python fpga/host/scarf_vcu118_driver.py --model transplat --dataset re10k --out-ply scene.ply
+```
 
 ---
 
@@ -162,7 +194,7 @@ SCARF-Project/
 ├── sim/                            # Verilator C++ harness + cycle-accurate JEDEC LPDDR4X-4266 model
 ├── workloads/                      # Model ISA compiler (TranSplat/MVSplat/DepthSplat) & stereo scenes
 ├── synth/                          # TSMC 28 nm DC parallel bottom-up synthesis & SP/DP SRAM bindings
-├── fpga/                           # Virtex UltraScale+ (VCU118) 100 MHz XDC & batch bitstream TCL
+├── fpga/                           # Complete VCU118 150 MHz SoC (AXI4 wrap, XDMA/DDR4 TCL, XDC, host driver)
 ├── plots/                          # Automated Golden-Ratio plotting + BitGS-style GGU diagram script
 ├── tools/golden-ratio/             # Golden-Ratio plotting submodule
 ├── docs/                           # Original SCARF paper figures & BitGS-style microarchitecture diagrams

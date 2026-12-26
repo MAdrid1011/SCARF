@@ -583,10 +583,11 @@ def cmd_synth(mhz: float, jobs: int, cores: int, emit_rtl: bool) -> None:
     )
 
 
-def cmd_fpga(run_vivado: bool) -> None:
-    """Emit Virtex UltraScale+ 100 MHz FPGA RTL, lint-verify, and optionally invoke Vivado."""
+def cmd_fpga(run_vivado: bool, mhz: int = 150, jobs: int = 16) -> None:
+    """Emit full-scale 48x48 Virtex UltraScale+ (VCU118) SoC RTL, lint-verify, and optionally invoke Vivado."""
     fpga_sv = CHISEL_DIR / "generated_fpga"
-    print(f"[fpga] Emitting compact Virtex UltraScale+ 100 MHz RTL -> {fpga_sv.relative_to(ROOT)}")
+    wrapper_v = ROOT / "fpga" / "rtl" / "scarf_fpga_soc_wrapper.v"
+    print(f"[fpga] Emitting full-scale 48x48 VCU118 SoC RTL -> {fpga_sv.relative_to(ROOT)}")
     subprocess.run(
         ["sbt", "runMain scarf.VerilogEmitter --fpga --split --out generated_fpga"],
         cwd=CHISEL_DIR,
@@ -594,29 +595,36 @@ def cmd_fpga(run_vivado: bool) -> None:
         check=True,
     )
     svs = sorted(str(p) for p in fpga_sv.glob("*.sv"))
-    print(f"[fpga] Verilator lint check across {len(svs)} split FPGA modules (top=ScarfFpgaTop)...")
+    print(f"[fpga] Verilator lint check across {len(svs)} split FPGA modules + AXI4 SoC wrapper...")
     subprocess.run(
-        ["verilator", "--lint-only", "-Wno-fatal", "--top-module", "ScarfFpgaTop", *svs],
+        ["verilator", "--lint-only", "-Wno-fatal", "--top-module", "scarf_fpga_soc_wrapper", str(wrapper_v), *svs],
         check=True,
     )
-    print("[fpga] Lint PASS! FPGA RTL + XDC + TCL ready:")
-    print("  - RTL: chisel/generated_fpga/*.sv (ScarfFpgaTop)")
-    print("  - XDC: fpga/scarf_vcu118_100mhz.xdc (xcvu9p-flga2104-2L-e @ 100 MHz)")
-    print("  - TCL: fpga/build_bitstream.tcl")
+    print("[fpga] Lint PASS! VCU118 Complete SoC RTL + XDC + TCL + Host Driver ready:")
+    print("  - Core RTL  : chisel/generated_fpga/*.sv (48x48 MMCU + 448 KB BRAM/URAM + ScarfFpgaTop)")
+    print("  - SoC Wrap  : fpga/rtl/scarf_fpga_soc_wrapper.v (AXI4-Lite CSR + 256-bit AXI4 Master + MSI-X IRQ)")
+    print("  - SoC TCL   : fpga/build_vcu118_soc.tcl (PCIe Gen3 x8 XDMA + 2.5 GB DDR4-2400 MIG + JTAG + UART)")
+    print("  - XDC Pins  : fpga/vcu118_soc.xdc (129/129 physical VCU118 pins, 0 unconstrained)")
+    print("  - Host Drv  : fpga/host/scarf_vcu118_driver.py (H2C image upload -> C2H 3DGS .ply export)")
     if run_vivado:
         import shutil
         vivado = shutil.which("vivado")
         if not vivado:
-            print("[fpga] NOTE: Full `vivado` synthesis/bitstream binary not found on PATH "
-                  "(only `vivado_lab` hardware manager is installed on this machine).")
-            print("[fpga] On a host with full Vivado installed, run:")
-            print("       vivado -mode batch -source fpga/build_bitstream.tcl")
+            print("[fpga] NOTE: Full `vivado` synthesis/bitstream binary not found on PATH.")
+            print("[fpga] On a host with full Vivado 2025.2 installed, run:")
+            print(f"       FPGA_MHZ={mhz} FPGA_JOBS={jobs} vivado -mode batch -source fpga/build_vcu118_soc.tcl")
             return
         env = os.environ.copy()
         env.setdefault("FPGA_RTL_DIR", str(fpga_sv))
         env.setdefault("FPGA_OUT_DIR", str(ROOT / "fpga" / "build"))
-        env.setdefault("FPGA_XDC", str(ROOT / "fpga" / "scarf_vcu118_100mhz.xdc"))
-        subprocess.run([vivado, "-mode", "batch", "-source", str(ROOT / "fpga" / "build_bitstream.tcl")], cwd=ROOT, env=env, check=True)
+        env["FPGA_MHZ"] = str(mhz)
+        env["FPGA_JOBS"] = str(jobs)
+        subprocess.run(
+            [vivado, "-mode", "batch", "-source", str(ROOT / "fpga" / "build_vcu118_soc.tcl")],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
 
 
 def cmd_plot(diagrams: bool) -> None:
@@ -657,8 +665,10 @@ def main() -> None:
     p_synth.add_argument("--cores", type=int, default=4)
     p_synth.add_argument("--no-emit", action="store_true", help="Reuse existing chisel/generated_split/*.sv")
 
-    p_fpga = sub.add_parser("fpga", help="Emit & lint Virtex UltraScale+ 100 MHz FPGA flow")
-    p_fpga.add_argument("--vivado", action="store_true", help="Invoke Vivado batch bitstream flow if installed")
+    p_fpga = sub.add_parser("fpga", help="Emit, lint, and build complete VCU118 (XCVU9P) 150 MHz FPGA SoC")
+    p_fpga.add_argument("--vivado", action="store_true", help="Run Vivado 2025.2 full SoC synthesis, P&R & bitstream")
+    p_fpga.add_argument("--mhz", type=int, default=150, help="Target SCARF core clock in MHz (default: 150)")
+    p_fpga.add_argument("--jobs", type=int, default=16, help="Parallel Vivado jobs (default: 16)")
 
     p_plot = sub.add_parser("plot", help="Generate all Golden-Ratio figures and architecture diagrams")
     p_plot.add_argument("--no-diagrams", action="store_true")
@@ -686,7 +696,7 @@ def main() -> None:
     elif args.cmd == "synth":
         cmd_synth(mhz=args.mhz, jobs=args.jobs, cores=args.cores, emit_rtl=not args.no_emit)
     elif args.cmd == "fpga":
-        cmd_fpga(run_vivado=args.vivado)
+        cmd_fpga(run_vivado=args.vivado, mhz=args.mhz, jobs=args.jobs)
     elif args.cmd == "plot":
         cmd_plot(diagrams=not args.no_diagrams)
 

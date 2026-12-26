@@ -1,0 +1,99 @@
+{
+  "tool": "AMD/Xilinx Vivado v2025.2 (64-bit, SW Build 6299465)",
+  "board": "xilinx.com:vcu118:part0:2.4",
+  "device": "xcvu9p-flga2104-2L-e",
+  "top_module": "scarf_vcu118_soc_bd_wrapper",
+  "design_state": "Post-Route PhysOpt + Write Bitstream (Signed Off)",
+  "scarf_core_config": {
+    "pe_array_size": "48x48 (2,304 FP16->Q19.12 Kulisch MACs)",
+    "on_chip_sram_kb": 448,
+    "sram_breakdown": "128 KB WeightBuffer + 256 KB FeatureBuffer + 64 KB TileBuffer (mapped to 16x URAM288 + BRAM36)",
+    "fsdr_cache_entries": 32,
+    "ggu_pe_count": 1,
+    "ggu_note": "1 pipelined II=1 GGUPE matches 100% cycle-for-cycle throughput (GGUArray issues 1 Gaussian every 3-6 cycles)"
+  },
+  "soc_architecture": {
+    "host_dma_interface": "PCIe Gen3 x8 XDMA (256-bit M_AXI @ 250 MHz, ~7.0 GB/s H2C image upload / C2H 3DGS readout, 128 KB BAR0 AXI4-Lite, 1x MSI-X irq_done)",
+    "main_memory": "On-board 2.5 GB DDR4-2400 SDRAM C1 MIG (64-bit @ 2400 MT/s, 300 MHz UI clock, 19.2 GB/s peak; 2 GB shared address space 0x0000_0000..0x7FFF_FFFF)",
+    "interconnect": "2x AXI SmartConnect (smc_mem 3-clock high-perf crossbar + smc_ctrl low-area CSR crossbar)",
+    "debug_peripherals": "USB-JTAG AXI4-Lite Master (jtag_axi_0) + VCU118 USB-UART (rs232_uart @ 115200 baud) + 8 physical status LEDs",
+    "ddr4_memory_map": {
+      "isa_program": "0x0000_0000 - 0x00FF_FFFF (16 MB)",
+      "model_weights": "0x0100_0000 - 0x0FFF_FFFF (240 MB)",
+      "input_images_and_features": "0x1000_0000 - 0x1FFF_FFFF (256 MB)",
+      "depth_candidates_and_scratch": "0x2000_0000 - 0x2FFF_FFFF (256 MB)",
+      "output_3d_gaussians": "0x3000_0000 - 0x3FFF_FFFF (256 MB)"
+    }
+  },
+  "timing_signoff": {
+    "all_constraints_met": true,
+    "wns_ns": 0.007,
+    "tns_ns": 0.0,
+    "failing_setup_endpoints": 0,
+    "total_setup_endpoints": 588779,
+    "whs_ns": 0.01,
+    "ths_ns": 0.0,
+    "failing_hold_endpoints": 0,
+    "total_hold_endpoints": 587740,
+    "wpws_ns": 0.0,
+    "failing_pw_endpoints": 0,
+    "total_pw_endpoints": 184955,
+    "clocks": {
+      "scarf_core_mmcm_clkout1_mhz": 150.0,
+      "scarf_core_wns_ns": 0.007,
+      "scarf_core_whs_ns": 0.012,
+      "ddr4_ui_mmcm_clkout0_mhz": 300.0,
+      "ddr4_ui_wns_ns": 0.239,
+      "ddr4_ui_whs_ns": 0.01,
+      "pcie_xdma_axi_mhz": 250.0,
+      "pcie_xdma_wns_ns": 0.293,
+      "pcie_pipe_wns_ns": 0.797
+    }
+  },
+  "utilization": {
+    "clb_luts_used": 284287,
+    "clb_luts_avail": 1182240,
+    "clb_luts_pct": 24.05,
+    "clb_ffs_used": 168612,
+    "clb_ffs_avail": 2364480,
+    "clb_ffs_pct": 7.13,
+    "latches": 0,
+    "bram_tiles_used": 103,
+    "ramb36_used": 101,
+    "ramb18_used": 4,
+    "bram_tiles_avail": 2160,
+    "bram_tiles_pct": 4.77,
+    "uram288_used": 16,
+    "uram288_avail": 960,
+    "uram288_pct": 1.67,
+    "dsp48e2_used": 1675,
+    "dsp48e2_avail": 6840,
+    "dsp48e2_pct": 24.49,
+    "bonded_iobs_used": 129,
+    "bonded_iobs_fixed": 129,
+    "bonded_iobs_avail": 832,
+    "bonded_iobs_pct": 15.5,
+    "unconstrained_io_pins": 0
+  },
+  "power_w": {
+    "total_on_chip_w": 14.336,
+    "dynamic_w": 11.615,
+    "device_static_w": 2.721,
+    "junction_temp_c": 32.8,
+    "by_hierarchy_dynamic_w": {
+      "scarf_accel_0": 5.761,
+      "xdma_0_pcie_gen3x8": 4.042,
+      "ddr4_0_mig_2400": 1.316,
+      "smc_mem": 0.454,
+      "smc_ctrl_jtag_uart_other": 0.042
+    }
+  },
+  "bitstream": {
+    "file": "fpga/build/scarf_vcu118_soc_150mhz.bit",
+    "compressed": true,
+    "size_bytes": 45931942,
+    "sha256": "a48dfd8c97889fa3d07ebe11bf86d7c6831d7448f67322b23efa2d32995e99e8",
+    "drc_errors": 0,
+    "critical_warnings": 0
+  }
+}

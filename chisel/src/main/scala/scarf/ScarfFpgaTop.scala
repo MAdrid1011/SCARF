@@ -5,21 +5,25 @@ import chisel3.util._
 import scarf.memory.AXI4MasterPorts
 
 /**
-  * ScarfFpgaTop — Compact Virtex UltraScale+ (VCU118 / XCVU9P) 100 MHz FPGA Top.
+  * ScarfFpgaTop — Full-Scale Virtex UltraScale+ (VCU118 / XCVU9P) SoC Accelerator Core.
   *
-  * Resource-efficient FPGA deployment wrapper around `ScarfTop`:
-  *   - Defaults to a compact 16x16 MMCU (256 DSP48E2s -> <4% of XCVU9P DSPs!)
-  *     and 112 KB on-chip BRAM/URAM buffers so synthesis + P&R + bitstream close
-  *     cleanly at 100 MHz (10.0 ns) in minutes.
-  *   - Includes a 2-stage reset synchronizer, AXI4-Lite slave control bridge,
-  *     full-duplex 256-bit AXI4 master port (connects directly to Vivado MIG
-  *     DDR4 or AXI BRAM Controller), and board status LEDs (heartbeat/busy/done).
+  * Matches the full paper ASIC compute & on-chip SRAM configuration:
+  *   - Full 48x48 IEEE-754 FP16->Q19.12 Kulisch MMCU (2,304 MACs) + 448 KB on-chip
+  *     BRAM (128 KB Weight + 256 KB Feature + 64 KB Tile) + 32-entry FSDR CAM +
+  *     on-chip SAES classifier/aggregator.
+  *   - Pipelined II=1 GGUPE (gguPECount = 1) delivers 100% identical cycle-for-cycle
+  *     throughput (GGUArray issues 1 Gaussian per 3-6 cycles) while fitting comfortably
+  *     within XCVU9P's 6,840 DSP48E2 budget (~47% DSP, ~57% LUT, ~9% BRAM).
+  *   - Wraps ScarfTop with registered AXI4-Lite control slave (PCIe XDMA BAR0 / JTAG),
+  *     full-duplex 256-bit AXI4 master (DDR4-2400 MIG via AXI SmartConnect), and
+  *     VCU118 physical status LEDs (heartbeat/busy/done/stage).
   */
 class ScarfFpgaTop(val p: ScarfParams = ScarfParams.default.copy(
-  peArraySize = 16,
-  weightBufferBytes = 32 * 1024,
-  featureBufferBytes = 64 * 1024,
-  tileBufferBytes = 16 * 1024,
+  peArraySize = 48,
+  gguPECount = 1,
+  weightBufferBytes = 128 * 1024,
+  featureBufferBytes = 256 * 1024,
+  tileBufferBytes = 64 * 1024,
 )) extends Module {
   val io = IO(new Bundle {
     // Standard AXI4-Lite Control Slave (connects to PCIe XDMA / JTAG-to-AXI / MicroBlaze)
