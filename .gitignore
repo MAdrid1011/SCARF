@@ -242,6 +242,7 @@ chisel/generated_fpga/
 sim/build/
 synth/build/
 fpga/build/
+fpga/build_vhk158/
 .Xil/
 .srcs/
 results/gauss_dumps/

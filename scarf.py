@@ -583,11 +583,23 @@ def cmd_synth(mhz: float, jobs: int, cores: int, emit_rtl: bool) -> None:
     )
 
 
-def cmd_fpga(run_vivado: bool, mhz: int = 150, jobs: int = 16) -> None:
-    """Emit full-scale 48x48 Virtex UltraScale+ (VCU118) SoC RTL, lint-verify, and optionally invoke Vivado."""
+def cmd_fpga(run_vivado: bool, board: str = "vcu118", mhz: Optional[int] = None, jobs: int = 16, mem_target: str = "ddr4") -> None:
+    """Emit full-scale 48x48 FPGA SoC RTL, lint-verify, and optionally invoke Vivado (VCU118 or VHK158)."""
     fpga_sv = CHISEL_DIR / "generated_fpga"
-    wrapper_v = ROOT / "fpga" / "rtl" / "scarf_fpga_soc_wrapper.v"
-    print(f"[fpga] Emitting full-scale 48x48 VCU118 SoC RTL -> {fpga_sv.relative_to(ROOT)}")
+    if board == "vhk158":
+        target_mhz = mhz if mhz is not None else 100
+        wrapper_v = ROOT / "fpga" / "rtl" / "scarf_vhk158_soc_wrapper.v"
+        top_mod = "scarf_vhk158_soc_wrapper"
+        tcl_script = ROOT / "fpga" / "build_vhk158_soc.tcl"
+        out_dir = ROOT / "fpga" / "build_vhk158"
+    else:
+        target_mhz = mhz if mhz is not None else 150
+        wrapper_v = ROOT / "fpga" / "rtl" / "scarf_fpga_soc_wrapper.v"
+        top_mod = "scarf_fpga_soc_wrapper"
+        tcl_script = ROOT / "fpga" / "build_vcu118_soc.tcl"
+        out_dir = ROOT / "fpga" / "build"
+
+    print(f"[fpga] Emitting full-scale 48x48 {board.upper()} SoC RTL -> {fpga_sv.relative_to(ROOT)}")
     subprocess.run(
         ["sbt", "runMain scarf.VerilogEmitter --fpga --split --out generated_fpga"],
         cwd=CHISEL_DIR,
@@ -595,32 +607,30 @@ def cmd_fpga(run_vivado: bool, mhz: int = 150, jobs: int = 16) -> None:
         check=True,
     )
     svs = sorted(str(p) for p in fpga_sv.glob("*.sv"))
-    print(f"[fpga] Verilator lint check across {len(svs)} split FPGA modules + AXI4 SoC wrapper...")
+    print(f"[fpga] Verilator lint check across {len(svs)} split FPGA modules + {top_mod}...")
     subprocess.run(
-        ["verilator", "--lint-only", "-Wno-fatal", "--top-module", "scarf_fpga_soc_wrapper", str(wrapper_v), *svs],
+        ["verilator", "--lint-only", "-Wno-fatal", "--top-module", top_mod, str(wrapper_v), *svs],
         check=True,
     )
-    print("[fpga] Lint PASS! VCU118 Complete SoC RTL + XDC + TCL + Host Driver ready:")
-    print("  - Core RTL  : chisel/generated_fpga/*.sv (48x48 MMCU + 448 KB BRAM/URAM + ScarfFpgaTop)")
-    print("  - SoC Wrap  : fpga/rtl/scarf_fpga_soc_wrapper.v (AXI4-Lite CSR + 256-bit AXI4 Master + MSI-X IRQ)")
-    print("  - SoC TCL   : fpga/build_vcu118_soc.tcl (PCIe Gen3 x8 XDMA + 2.5 GB DDR4-2400 MIG + JTAG + UART)")
-    print("  - XDC Pins  : fpga/vcu118_soc.xdc (129/129 physical VCU118 pins, 0 unconstrained)")
-    print("  - Host Drv  : fpga/host/scarf_vcu118_driver.py (H2C image upload -> C2H 3DGS .ply export)")
+    print(f"[fpga] Lint PASS! {board.upper()} Complete SoC RTL + XDC + TCL + Host Driver ready.")
     if run_vivado:
         import shutil
         vivado = shutil.which("vivado")
         if not vivado:
             print("[fpga] NOTE: Full `vivado` synthesis/bitstream binary not found on PATH.")
             print("[fpga] On a host with full Vivado 2025.2 installed, run:")
-            print(f"       FPGA_MHZ={mhz} FPGA_JOBS={jobs} vivado -mode batch -source fpga/build_vcu118_soc.tcl")
+            extra = f"FPGA_MEM_TARGET={mem_target} " if board == "vhk158" else ""
+            print(f"       {extra}FPGA_MHZ={target_mhz} FPGA_JOBS={jobs} vivado -mode batch -source {tcl_script.relative_to(ROOT)}")
             return
         env = os.environ.copy()
         env.setdefault("FPGA_RTL_DIR", str(fpga_sv))
-        env.setdefault("FPGA_OUT_DIR", str(ROOT / "fpga" / "build"))
-        env["FPGA_MHZ"] = str(mhz)
+        env.setdefault("FPGA_OUT_DIR", str(out_dir))
+        env["FPGA_MHZ"] = str(target_mhz)
         env["FPGA_JOBS"] = str(jobs)
+        if board == "vhk158":
+            env.setdefault("FPGA_MEM_TARGET", mem_target)
         subprocess.run(
-            [vivado, "-mode", "batch", "-source", str(ROOT / "fpga" / "build_vcu118_soc.tcl")],
+            [vivado, "-mode", "batch", "-source", str(tcl_script)],
             cwd=ROOT,
             env=env,
             check=True,
@@ -665,10 +675,12 @@ def main() -> None:
     p_synth.add_argument("--cores", type=int, default=4)
     p_synth.add_argument("--no-emit", action="store_true", help="Reuse existing chisel/generated_split/*.sv")
 
-    p_fpga = sub.add_parser("fpga", help="Emit, lint, and build complete VCU118 (XCVU9P) 150 MHz FPGA SoC")
-    p_fpga.add_argument("--vivado", action="store_true", help="Run Vivado 2025.2 full SoC synthesis, P&R & bitstream")
-    p_fpga.add_argument("--mhz", type=int, default=150, help="Target SCARF core clock in MHz (default: 150)")
+    p_fpga = sub.add_parser("fpga", help="Emit, lint, and build complete FPGA SoC (VCU118 150 MHz or VHK158 100 MHz)")
+    p_fpga.add_argument("--board", default="vcu118", choices=("vcu118", "vhk158"), help="Target FPGA board (default: vcu118)")
+    p_fpga.add_argument("--vivado", action="store_true", help="Run Vivado 2025.2 full SoC synthesis, P&R & bitstream/PDI")
+    p_fpga.add_argument("--mhz", type=int, default=None, help="Target SCARF core clock in MHz (default: 150 VCU118 / 100 VHK158)")
     p_fpga.add_argument("--jobs", type=int, default=16, help="Parallel Vivado jobs (default: 16)")
+    p_fpga.add_argument("--mem-target", default="ddr4", choices=("ddr4", "hbm"), help="VHK158 memory target (default: ddr4)")
 
     p_plot = sub.add_parser("plot", help="Generate all Golden-Ratio figures and architecture diagrams")
     p_plot.add_argument("--no-diagrams", action="store_true")
@@ -696,7 +708,7 @@ def main() -> None:
     elif args.cmd == "synth":
         cmd_synth(mhz=args.mhz, jobs=args.jobs, cores=args.cores, emit_rtl=not args.no_emit)
     elif args.cmd == "fpga":
-        cmd_fpga(run_vivado=args.vivado, mhz=args.mhz, jobs=args.jobs)
+        cmd_fpga(run_vivado=args.vivado, board=args.board, mhz=args.mhz, jobs=args.jobs, mem_target=args.mem_target)
     elif args.cmd == "plot":
         cmd_plot(diagrams=not args.no_diagrams)
 

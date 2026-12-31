@@ -2,12 +2,13 @@
 
 # SCARF: Scene-Adaptive Depth-Guided G-3DGS Encoder Accelerator
 
-**Open-Source Chisel 6.6 RTL · Cycle-Accurate Verilator Simulation · 1 GHz TSMC 28 nm ASIC Sign-Off (0 Violations) · Virtex UltraScale+ VCU118 150 MHz Complete SoC Bitstream (0 Violations)**
+**Open-Source Chisel 6.6 RTL · Cycle-Accurate Verilator Simulation · 1 GHz TSMC 28 nm ASIC Sign-Off (0 Violations) · VCU118 150 MHz & Versal VHK158 100 MHz Silicon-Verified SoCs**
 
 [![Chisel](https://img.shields.io/badge/RTL-Chisel%206.6-0F766E?style=flat-square)](chisel/)
 [![ASIC](https://img.shields.io/badge/TSMC%2028nm-1.0%20GHz%20%7C%200%20Violations-15803D?style=flat-square)](results/dc_28nm_summary.json)
 [![Area & Power](https://img.shields.io/badge/28nm%20Core-9.20%20mm%C2%B2%20%7C%200.99%20W%20(active)-1D4ED8?style=flat-square)](synth/run_dc_28nm.py)
-[![FPGA SoC](https://img.shields.io/badge/VCU118%20SoC-150%20MHz%20%7C%200%20Violations%20%7C%20Bitgen%20OK-7E22CE?style=flat-square)](results/fpga_vcu118_summary.json)
+[![VCU118 SoC](https://img.shields.io/badge/VCU118%20SoC-150%20MHz%20%7C%200%20Violations-7E22CE?style=flat-square)](results/fpga_vcu118_summary.json)
+[![VHK158 SoC](https://img.shields.io/badge/VHK158%20Versal-100%20MHz%20%7C%20Silicon%20Verified-0E7490?style=flat-square)](results/fpga_vhk158_summary.json)
 [![Zenodo](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.21482384-2563EB?style=flat-square)](https://doi.org/10.5281/zenodo.21482384)
 [![Project Page](https://img.shields.io/badge/Project-SCARF%20Homepage-EA580C?style=flat-square)](https://madrid1011.github.io/SCARF/)
 
@@ -176,10 +177,28 @@ Host PC (fpga/host/scarf_vcu118_driver.py, Linux XDMA)
 
 ```bash
 # Emit 48x48 FPGA RTL, lint AXI4 SoC wrapper, and build the complete VCU118 150 MHz SoC bitstream
-python scarf.py fpga --vivado --mhz 150 --jobs 16
+python scarf.py fpga --board vcu118 --vivado --mhz 150 --jobs 16
 
 # Run host PCIe XDMA image upload -> SCARF execution -> 3D Gaussian .ply export (supports --dry-run)
 python fpga/host/scarf_vcu118_driver.py --model transplat --dataset re10k --out-ply scene.ply
+```
+
+---
+
+## Versal HBM (EK-VHK158) Live Silicon-Verified 100 MHz FPGA Prototype SoC
+
+In addition to VCU118, SCARF has been synthesized, timing-closed (**0 violations across 302,945 endpoints**, `WNS = +0.416 ns`), deployed, and **verified end-to-end on physical AMD/Xilinx EK-VHK158 (`xcvh1582`, ES1 `0x04D28093`) silicon** using **Vivado 2025.2** (full sign-off & live telemetry JSON: [`results/fpga_vhk158_summary.json`](results/fpga_vhk158_summary.json)):
+
+- **SoC Integration ([`fpga/build_vhk158_soc.tcl`](fpga/build_vhk158_soc.tcl), [`fpga/rtl/scarf_vhk158_soc_wrapper.v`](fpga/rtl/scarf_vhk158_soc_wrapper.v))**: Versal CIPS Dual ARM Cortex-A72 (`M_AXI_FPD` → `0xA400_0000` AXI4-Lite CSRs), Versal Hard AXI NoC (`axi_noc_0/S06_AXI` → 16 GB DDR4-3200 RDIMM High Window `0x08_0000_0000..0x08_7FFF_FFFF`, optional `FPGA_MEM_TARGET=hbm` for production HBM2e), and a pure Verilog **AXI4 4 KB boundary burst splitter** (ARM IHI 0022E A3.4.1) on both AR and AW channels for strict Versal Hard NoC NMU compliance.
+- **Post-Route Sign-Off @ 100 MHz**: `WNS = +0.416 ns`, `TNS = 0.000 ns` (`0 / 302,945`), `WHS = +0.010 ns`; **215,744 CLB LUTs (12.30%)**, **104,109 FFs (2.97%)**, **17 BRAM (0.67%)**, **16 URAM (1.23%)**, **1,528 DSP58 (20.67%)**, **126 / 126 fixed IOBs**, **9.25 W** dynamic power.
+- **Live Silicon Execution (64×64 Feature Grid, 512 Tiles @ 100 MHz)**: `STATUS = 0x0000_000A` (`DONE=1`, `0` PMC EAM errors), **20,572,649 cycles (205.73 ms)**, **94.46% FSDR hit rate** (`4,209 / 4,456`, `-70.8%` depth candidates), **SAES `302 L0 / 14 L1 / 196 Full`**, **4,456 Gaussians emitted** (`-45.6%`, `855,552 B`, bit-exact `CRC32 = 0x0af9f605`), `99.94%` GGU overlap, on-chip SYSMON die temperature **43.8 °C (PMC/PL) / 40.4 °C (APU)**.
+
+```bash
+# Emit 48x48 FPGA RTL, lint VHK158 wrapper (with 4 KB splitter), and build the 100 MHz DDR4 SoC PDI
+python scarf.py fpga --board vhk158 --vivado --mhz 100 --jobs 16
+
+# (Optional, ES1 silicon boards only) Patch Vivado production IDCODE (0x14d28093 -> 0x04d28093)
+python fpga/host/patch_vhk158_es1_pdi.py BOOT.BIN BOOT_ES1.BIN
 ```
 
 ---
@@ -194,7 +213,7 @@ SCARF-Project/
 ├── sim/                            # Verilator C++ harness + cycle-accurate JEDEC LPDDR4X-4266 model
 ├── workloads/                      # Model ISA compiler (TranSplat/MVSplat/DepthSplat) & stereo scenes
 ├── synth/                          # TSMC 28 nm DC parallel bottom-up synthesis & SP/DP SRAM bindings
-├── fpga/                           # Complete VCU118 150 MHz SoC (AXI4 wrap, XDMA/DDR4 TCL, XDC, host driver)
+├── fpga/                           # VCU118 (150 MHz) & Versal VHK158 (100 MHz) FPGA SoCs (RTL wrap, TCL, XDC, drivers)
 ├── plots/                          # Automated Golden-Ratio plotting + BitGS-style GGU diagram script
 ├── tools/golden-ratio/             # Golden-Ratio plotting submodule
 ├── docs/                           # Original SCARF paper figures & BitGS-style microarchitecture diagrams
